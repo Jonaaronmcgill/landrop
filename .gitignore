@@ -1,0 +1,25 @@
+# Build output
+dist/
+build/
+*.spec
+.build-venv/
+.build-venv-*/
+
+# Python
+__pycache__/
+*.pyc
+
+# Compiled binaries and archives
+*.exe
+LanDrop-mac-*
+LanDrop-linux
+*.zip
+
+# LanDrop runtime / test artifacts
+.landrop_staging/
+tests/run/
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db

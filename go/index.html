@@ -1,0 +1,874 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LanDrop</title>
+<style>
+  :root { --bg:#0b0f17; --panel:#121826; --panel2:#182033; --line:#24304a; --text:#e6ecf7;
+          --muted:#8b98b3; --accent:#4f8cff; --accent2:#7c5cff; --good:#2ecc8f; --bad:#ff5d6c; --warn:#ffb84d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+         background:radial-gradient(1200px 600px at 20% -10%, #16213d 0%, var(--bg) 60%); color:var(--text); min-height:100vh; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between;
+           padding:18px 24px; border-bottom:1px solid var(--line); background:rgba(10,14,22,.7); position:sticky; top:0; z-index:5;}
+  .brand { display:flex; align-items:center; gap:12px; font-weight:700; font-size:20px; }
+  .logo { width:36px; height:36px; border-radius:10px; background:linear-gradient(135deg,var(--accent),var(--accent2));
+          display:grid; place-items:center; font-size:18px; box-shadow:0 0 24px rgba(79,140,255,.45); }
+  .me { color:var(--muted); font-size:13px; font-weight:500; }
+  .hdr-right { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .urlbox { display:flex; align-items:center; gap:8px; background:var(--panel); border:1px solid var(--line);
+            padding:8px 12px; border-radius:12px; font-size:13px; flex-wrap:wrap; }
+  .urlbox code { color:#9cc2ff; font-size:14px; word-break:break-all; }
+  main { max-width:1180px; margin:0 auto; padding:22px; display:grid; grid-template-columns: 1.1fr .9fr; gap:18px; }
+  @media (max-width: 860px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px; margin-bottom:18px; }
+  main > section > .card:last-child { margin-bottom:0; }
+  h2 { margin:0 0 12px; font-size:15px; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); }
+  #drop { border:2px dashed #314066; border-radius:14px; padding:22px; text-align:center; color:var(--muted);
+          transition:.15s; background:var(--panel2); }
+  #drop.hover { border-color:var(--accent); background:#1b2742; color:var(--text); }
+  #drop strong { color:var(--text); }
+  .pickrow { display:flex; gap:8px; justify-content:center; margin-top:10px; flex-wrap:wrap; }
+  .filelist { margin-top:10px; font-size:13px; color:var(--muted); max-height:140px; overflow:auto; text-align:left; }
+  .peers { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:12px; margin-top:14px; }
+  .peer { background:var(--panel2); border:1px solid var(--line); border-radius:14px; padding:16px 10px; text-align:center;
+          cursor:pointer; transition:.15s; position:relative; }
+  .peer:hover, .peer.hover { transform:translateY(-2px); border-color:var(--accent); box-shadow:0 0 0 3px rgba(79,140,255,.2); }
+  .peer .icon { font-size:38px; line-height:1; }
+  .peer .pname { margin-top:8px; font-weight:600; word-break:break-word; }
+  .peer .pmeta { font-size:12px; color:var(--muted); margin-top:2px; }
+  .peer .star { position:absolute; top:8px; right:10px; color:var(--warn); font-size:14px; }
+  .empty { color:var(--muted); font-size:14px; padding:14px; text-align:center; grid-column:1/-1; }
+  .row { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; align-items:center; }
+  input[type=text], input[type=password], select, textarea { flex:1; min-width:140px; background:#0d1320; border:1px solid var(--line); color:var(--text);
+                     padding:10px 12px; border-radius:10px; font-size:14px; font-family:inherit; }
+  textarea { width:100%; min-height:72px; resize:vertical; }
+  select { flex:0 1 auto; }
+  button { background:var(--accent); color:white; border:0; padding:10px 14px; border-radius:10px; cursor:pointer; font-weight:600; font-size:14px; }
+  button.secondary { background:#26324c; }
+  button.good { background:var(--good); color:#04150d; }
+  button.bad { background:var(--bad); }
+  button.small { padding:5px 10px; font-size:12px; border-radius:8px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .item { background:var(--panel2); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:10px; font-size:14px; }
+  .top { display:flex; justify-content:space-between; gap:8px; align-items:center; }
+  .bar { height:8px; background:#0b1120; border-radius:6px; overflow:hidden; margin-top:8px; }
+  .bar > div { height:100%; width:0; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .25s; }
+  .meta { color:var(--muted); font-size:12px; margin-top:6px; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; align-items:center; }
+  .acts { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .tag { font-size:11px; padding:3px 8px; border-radius:999px; background:#26324c; text-transform:uppercase; letter-spacing:.04em; white-space:nowrap; }
+  .tag.completed, .tag.active { background:rgba(46,204,143,.18); color:var(--good); }
+  .tag.declined, .tag.failed, .tag.expired, .tag.revoked { background:rgba(255,93,108,.18); color:var(--bad); }
+  .tag.cancelled, .tag.used { background:rgba(139,152,179,.2); color:#c3cbe0; }
+  .tag.waiting, .tag.pending, .tag.offering { background:rgba(255,184,77,.18); color:var(--warn); }
+  .tag.transferring, .tag.accepted { background:rgba(79,140,255,.2); color:#9cc2ff; }
+  label.toggle { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--muted); cursor:pointer; }
+  .overlay { position:fixed; inset:0; background:rgba(4,6,12,.65); display:none; align-items:center; justify-content:center; z-index:20; padding:16px; }
+  .overlay.show { display:flex; }
+  .modal { width:min(440px,100%); background:var(--panel); border:1px solid #3a4d78; border-radius:20px; padding:24px; text-align:center; max-height:92vh; overflow:auto; }
+  #overlay .modal { animation:pop .25s ease, glow 1.6s ease-in-out infinite alternate; }
+  @keyframes pop { from { transform:scale(.9); opacity:0 } to { transform:scale(1); opacity:1 } }
+  @keyframes glow { from { box-shadow:0 20px 80px rgba(0,0,0,.6), 0 0 0 4px rgba(79,140,255,.15);} to { box-shadow:0 20px 80px rgba(0,0,0,.6), 0 0 0 10px rgba(124,92,255,.28);} }
+  .modal .big { font-size:54px; }
+  .modal h3 { margin:10px 0 4px; }
+  .modal ul { text-align:left; max-height:160px; overflow:auto; background:var(--panel2); border-radius:10px; padding:10px 10px 10px 28px; font-size:13px; }
+  .modal .actions { display:flex; gap:10px; margin-top:16px; }
+  .modal .actions button { flex:1; padding:12px; font-size:15px; }
+  .qrbox { background:#fff; border-radius:14px; padding:10px; display:inline-block; margin:12px auto 6px; line-height:0; }
+  .qrbox svg { width:min(260px,70vw); height:auto; }
+  .qrurl { font-size:13px; color:#9cc2ff; word-break:break-all; margin:6px 0; }
+  .share { display:flex; gap:12px; align-items:flex-start; }
+  .share .mini { background:#fff; border-radius:8px; padding:4px; line-height:0; cursor:pointer; flex:none; }
+  .share .mini svg { width:84px; height:84px; }
+  .share .sgrow { flex:1; min-width:0; }
+  .share .surl { font-size:12px; color:#9cc2ff; word-break:break-all; margin-top:4px; }
+  .text-body { white-space:pre-wrap; word-break:break-word; margin-top:6px; font-size:14px; }
+  .text-body a { color:#9cc2ff; }
+  #toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#1d2740; border:1px solid var(--line);
+           padding:10px 16px; border-radius:12px; display:none; z-index:40; font-size:14px; max-width:90vw; }
+  .hint { font-size:12px; color:var(--muted); margin-top:8px; }
+  /* ---- settings drawer ---- */
+  #drawer { position:fixed; top:0; right:0; bottom:0; width:min(420px,100%); background:var(--panel); border-left:1px solid var(--line);
+            transform:translateX(105%); transition:transform .2s ease; z-index:25; overflow:auto; padding:20px; box-shadow:-20px 0 60px rgba(0,0,0,.5); }
+  #drawer.show { transform:none; }
+  .set { border-bottom:1px solid var(--line); padding:12px 0; }
+  .set:last-child { border-bottom:0; }
+  .set .lbl { font-weight:600; font-size:14px; }
+  .set .row { margin-top:8px; }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11px; color:var(--muted); word-break:break-all; }
+  /* ---- Connected & Attempted Devices panel ---- */
+  .devhead { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  .devhead h2 { margin:0; }
+  .legend { display:flex; gap:6px; flex-wrap:wrap; }
+  .devs { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:10px; }
+  .dev { background:var(--panel2); border:1px solid var(--line); border-left:4px solid var(--line); border-radius:12px; padding:11px 12px; font-size:13px; display:flex; flex-direction:column; gap:6px; }
+  .dev .dtop { display:flex; align-items:center; gap:10px; }
+  .dev .dicon { font-size:26px; line-height:1; }
+  .dev .dname { font-weight:600; font-size:14px; word-break:break-word; }
+  .dev .dmeta { color:var(--muted); font-size:12px; margin-top:1px; }
+  .dev .dgrow { flex:1; min-width:0; }
+  .dev .dact { color:var(--muted); font-size:12px; word-break:break-word; }
+  .dev .bar { margin-top:2px; }
+  .badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; text-transform:uppercase; letter-spacing:.05em; white-space:nowrap; border:1px solid transparent; }
+  .badge.sending   { background:rgba(34,211,238,.16); color:#22d3ee; border-color:rgba(34,211,238,.45); }
+  .badge.receiving { background:rgba(167,139,250,.16); color:#b8a5ff; border-color:rgba(167,139,250,.45); }
+  .badge.connected { background:rgba(46,204,143,.16); color:var(--good); border-color:rgba(46,204,143,.45); }
+  .badge.attempted { background:rgba(255,184,77,.16); color:var(--warn); border-color:rgba(255,184,77,.45); }
+  .badge.declined  { background:rgba(255,93,108,.16); color:var(--bad); border-color:rgba(255,93,108,.45); }
+  .badge.trusted   { background:rgba(255,184,77,.12); color:var(--warn); border-color:rgba(255,184,77,.35); }
+  .dev.s-sending { border-left-color:#22d3ee; } .dev.s-receiving { border-left-color:#a78bfa; }
+  .dev.s-connected { border-left-color:var(--good); } .dev.s-attempted { border-left-color:var(--warn); } .dev.s-declined { border-left-color:var(--bad); }
+  .sha { font-size:11px; padding:2px 7px; border-radius:999px; white-space:nowrap; }
+  .sha.verified { background:rgba(46,204,143,.16); color:var(--good); }
+  .sha.mismatch { background:rgba(255,93,108,.2); color:var(--bad); font-weight:700; }
+  .sha.unchecked { background:#26324c; color:var(--muted); }
+  input, textarea { -webkit-user-select:text; user-select:text; }  /* keep typing working in native webviews that disable text selection */
+  .notice { background:rgba(34,211,238,.1); border:1px solid rgba(34,211,238,.35); color:#9be7f5; border-radius:10px; padding:8px 12px; font-size:12px; margin-top:8px; display:none; }
+  .localonly { }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">&#8644;</div><div>LanDrop<div class="me" id="me">Starting&hellip;</div></div></div>
+  <div class="hdr-right">
+    <div class="urlbox" title="Open this address on a phone, tablet or any browser on the same WiFi to send files to this computer">
+      <span>&#128241; Phone/browser drop:</span> <code id="myurl">&hellip;</code>
+      <button class="secondary small" id="copyurl">Copy</button>
+      <button class="small" id="showqr" title="Show a QR code your phone camera can scan">QR</button>
+    </div>
+    <button class="secondary localonly" id="opensettings" title="Settings">&#9881; Settings</button>
+  </div>
+</header>
+<main>
+  <section class="card localonly" id="devcard" style="grid-column:1/-1">
+    <div class="devhead">
+      <h2 id="devtitle">Connected &amp; Attempted Devices <span id="devcount" style="color:#9cc2ff"></span></h2>
+      <div class="legend"><span class="badge sending">Sending</span><span class="badge receiving">Receiving</span><span class="badge connected">Connected</span><span class="badge attempted">Attempted</span><span class="badge declined">Declined</span></div>
+    </div>
+    <div class="devs" id="devices"><div class="empty">No other devices yet &mdash; open LanDrop on another computer or a phone browser on this WiFi.</div></div>
+    <div class="notice" id="portnote"></div>
+  </section>
+  <section>
+    <div class="card">
+      <h2 id="sendtitle">Send files &amp; folders</h2>
+      <div id="drop"><strong>Drop files or folders here</strong><br><span id="dropsub">then pick a device below</span>
+        <div class="pickrow"><button class="secondary small" id="pickfiles">Choose files</button><button class="secondary small" id="pickfolder">Choose folder</button></div>
+        <div class="filelist" id="filelist"></div></div>
+      <input type="file" id="picker" multiple style="display:none">
+      <input type="file" id="folderpicker" webkitdirectory directory multiple style="display:none">
+      <div class="row" id="guestrow" style="display:none">
+        <button id="sendhere" style="flex:1">Send selected files to <span id="hostname">this computer</span></button>
+      </div>
+      <div class="peers localonly" id="peers"><div class="empty">Searching for nearby LanDrop devices&hellip;</div></div>
+      <div class="row localonly" id="manualrow">
+        <input type="text" id="manual" placeholder="Manual: IP:Port (e.g. 192.168.1.23:45846)">
+        <button class="secondary" id="manualsend">Send to address</button>
+      </div>
+      <div class="row localonly">
+        <input type="password" id="sendpin" placeholder="Receiver PIN (only if the other device asks for one)" autocomplete="off" maxlength="12">
+      </div>
+      <div class="hint" id="manualhint">Use the manual address if devices don't appear automatically (e.g. a firewall blocks UDP discovery).</div>
+    </div>
+
+    <div class="card localonly" id="phonecard">
+      <h2>Send to Phone</h2>
+      <div class="hint" style="margin-top:0">Turns the selected files or folder into a private link + QR code. Scan it with any phone on this WiFi to download &mdash; no app needed. Folders download as a .zip.</div>
+      <div class="row">
+        <select id="shareexpiry" title="Link expiry"><option value="10">Expires in 10 min</option><option value="30" selected>Expires in 30 min</option><option value="60">Expires in 1 hour</option></select>
+        <label class="toggle"><input type="checkbox" id="shareonce"> One-time download</label>
+        <button id="sharebtn">Create phone link</button>
+      </div>
+      <div id="shares" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card" id="textcard">
+      <h2 id="texttitle">Quick Text / Link</h2>
+      <textarea id="textin" placeholder="Type or paste text, a link, a code, an address&hellip;" maxlength="65536"></textarea>
+      <div class="row">
+        <select id="texttarget" class="localonly"></select>
+        <button id="textsend">Send text</button>
+      </div>
+      <div id="texts" style="margin-top:12px"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <div class="top" style="flex-wrap:wrap">
+        <h2 style="margin:0">Transfers</h2>
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap" class="localonly">
+          <label class="toggle" id="autolabel"><input type="checkbox" id="autoaccept"> Auto-accept from trusted devices</label>
+          <button class="secondary small" id="reveal">Open Save Folder</button>
+        </div>
+      </div>
+      <div class="hint" id="savedir"></div>
+      <div id="transfers" style="margin-top:12px"><div class="empty">No active transfers</div></div>
+    </div>
+    <div class="card localonly" id="historycard">
+      <h2>History</h2>
+      <div id="history"><div class="empty">Nothing yet</div></div>
+    </div>
+  </section>
+</main>
+
+<div id="overlay" class="overlay"><div class="modal">
+  <div class="big" id="m-icon">&#128187;</div>
+  <h3 id="m-title">Incoming files</h3>
+  <div class="me" id="m-sub"></div>
+  <ul id="m-files"></ul>
+  <label class="toggle" style="justify-content:center;margin-top:8px"><input type="checkbox" id="m-trust"> Trust this device (auto-accept next time)</label>
+  <div class="actions"><button class="bad" id="m-decline">Decline</button><button class="good" id="m-accept">Accept</button></div>
+</div></div>
+
+<div id="qrmodal" class="overlay"><div class="modal">
+  <h3 id="qr-title">Quick-Connect</h3>
+  <div class="me" id="qr-sub">Scan with your phone camera (same WiFi)</div>
+  <div class="qrbox" id="qr-box"></div>
+  <div class="qrurl" id="qr-url"></div>
+  <div class="actions"><button class="secondary" id="qr-copy">Copy link</button><button id="qr-close">Done</button></div>
+</div></div>
+
+<div id="pinmodal" class="overlay"><div class="modal">
+  <div class="big">&#128274;</div>
+  <h3>PIN required</h3>
+  <div class="me" id="pin-sub">Enter the PIN shown in LanDrop's settings on the receiving computer.</div>
+  <div class="row"><input type="password" id="pin-in" maxlength="12" autocomplete="off" placeholder="PIN"></div>
+  <div class="actions"><button class="secondary" id="pin-cancel">Cancel</button><button id="pin-ok">Continue</button></div>
+</div></div>
+
+<aside id="drawer" class="localonly">
+  <div class="top"><h2 style="margin:0">Settings</h2><button class="secondary small" id="closesettings">Close</button></div>
+  <div class="set"><div class="lbl">Device name</div>
+    <div class="row"><input type="text" id="s-name" maxlength="64"><button class="small" id="s-name-save">Save</button></div></div>
+  <div class="set"><div class="lbl">Save received files to</div>
+    <div class="row"><input type="text" id="s-dir"><button class="secondary small" id="s-dir-pick" style="display:none">Browse&hellip;</button><button class="small" id="s-dir-save">Save</button></div>
+    <div class="acts"><button class="secondary small" id="s-dir-open">Open folder</button></div></div>
+  <div class="set"><div class="lbl">Trusted devices</div>
+    <label class="toggle" style="margin-top:8px"><input type="checkbox" id="s-auto"> Auto-accept files from trusted devices</label>
+    <div id="s-trusted" class="hint"></div></div>
+  <div class="set"><div class="lbl">Receive PIN</div>
+    <div class="hint">When on, other devices and phones must enter this PIN before they can send you files or text.</div>
+    <div class="row"><input type="text" id="s-pin" maxlength="12" placeholder="4-12 letters or digits" autocomplete="off"><button class="small" id="s-pin-save">Save PIN</button></div>
+    <label class="toggle" style="margin-top:8px"><input type="checkbox" id="s-pin-on"> Require PIN</label></div>
+  <div class="set"><div class="lbl">Notifications</div>
+    <label class="toggle" style="margin-top:8px"><input type="checkbox" id="s-mute"> Mute notifications &amp; sounds</label></div>
+  <div class="set" id="s-native"><div class="lbl">Desktop app</div>
+    <label class="toggle" style="margin-top:8px" id="s-tray-row"><input type="checkbox" id="s-tray"> Closing the window keeps LanDrop running in the menu bar / tray</label>
+    <label class="toggle" style="margin-top:8px"><input type="checkbox" id="s-login"> Launch at login</label></div>
+  <div class="set"><div class="lbl">Local HTTPS (optional)</div>
+    <div class="hint">Encrypts transfers on your network with a self-signed certificate. Phones will show a one-time certificate warning. Off by default.</div>
+    <label class="toggle" style="margin-top:8px"><input type="checkbox" id="s-https"> Enable local HTTPS</label>
+    <div class="mono" id="s-fp"></div></div>
+  <div class="set"><div class="lbl">Partial downloads</div>
+    <div class="hint">Interrupted transfers keep a hidden .part file so they can resume. They are removed automatically after 24 hours.</div>
+    <div class="acts"><button class="secondary small" id="s-cleanup">Clean up partial files now</button></div></div>
+  <div class="set"><div class="lbl">About</div><div class="mono" id="s-about"></div></div>
+</aside>
+<div id="toast"></div>
+<script>
+(function(){
+  "use strict";
+  var $ = function(id){ return document.getElementById(id); };
+  // ---------- tiny offline QR code generator (byte mode, ECC M, versions 1-40) -> inline SVG ----------
+  var QR = (function(){
+    var ECC = [[-1,7,10,15,20,26,18,20,24,30,18,20,24,26,30,22,24,28,30,28,28,28,28,30,30,26,28,30,30,30,30,30,30,30,30,30,30,30,30,30,30],
+               [-1,10,16,26,18,24,16,18,22,22,26,30,22,22,24,24,28,28,26,26,26,26,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28],
+               [-1,13,22,18,26,18,24,18,22,20,24,28,26,24,20,30,24,28,28,26,30,28,30,30,30,30,28,30,30,30,30,30,30,30,30,30,30,30,30,30,30],
+               [-1,17,28,22,16,22,28,26,26,24,28,24,28,22,24,24,30,28,28,26,28,30,24,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30]];
+    var BLK = [[-1,1,1,1,1,1,2,2,2,2,4,4,4,4,4,6,6,6,6,7,8,8,9,9,10,12,12,12,13,14,15,16,17,18,19,19,20,21,22,24,25],
+               [-1,1,1,1,2,2,4,4,4,5,5,5,8,9,9,10,10,11,13,14,16,17,17,18,20,21,23,25,26,28,29,31,33,35,37,38,40,43,45,47,49],
+               [-1,1,1,2,2,4,4,6,6,8,8,8,10,12,16,12,17,16,18,21,20,23,23,25,27,29,34,34,35,38,40,43,45,48,51,53,56,59,62,65,68],
+               [-1,1,1,2,4,4,4,5,6,8,8,11,11,16,16,18,16,19,21,25,25,25,34,30,32,35,37,40,42,45,48,51,54,57,60,63,66,70,74,77,81]];
+    var FMT = [1, 0, 3, 2]; // L M Q H
+    function numRaw(v){ var r = (16 * v + 128) * v + 64; if (v >= 2) { var na = Math.floor(v / 7) + 2; r -= (25 * na - 10) * na - 55; if (v >= 7) r -= 36; } return r; }
+    function numData(v, e){ return Math.floor(numRaw(v) / 8) - ECC[e][v] * BLK[e][v]; }
+    function mul(x, y){ var z = 0; for (var i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; }
+    function divisor(d){ var r = []; for (var i = 0; i < d - 1; i++) r.push(0); r.push(1); var root = 1;
+      for (i = 0; i < d; i++) { for (var j = 0; j < r.length; j++) { r[j] = mul(r[j], root); if (j + 1 < r.length) r[j] ^= r[j + 1]; } root = mul(root, 2); } return r; }
+    function remainder(data, div){ var r = div.map(function(){ return 0; });
+      data.forEach(function(b){ var f = b ^ r.shift(); r.push(0); div.forEach(function(c, i){ r[i] ^= mul(c, f); }); }); return r; }
+    function utf8(s){ var out = [], b = unescape(encodeURIComponent(s)); for (var i = 0; i < b.length; i++) out.push(b.charCodeAt(i)); return out; }
+    function encode(text, ecl){
+      var e = ecl == null ? 1 : ecl, bytes = utf8(text), v, cap;
+      for (v = 1; v <= 40; v++) { cap = numData(v, e) * 8; if (4 + (v < 10 ? 8 : 16) + bytes.length * 8 <= cap) break; }
+      if (v > 40) throw new Error("text too long for a QR code");
+      var bits = [];
+      function put(val, n){ for (var i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); }
+      put(4, 4); put(bytes.length, v < 10 ? 8 : 16); bytes.forEach(function(b){ put(b, 8); });
+      put(0, Math.min(4, cap - bits.length)); put(0, (8 - bits.length % 8) % 8);
+      for (var pad = 0xEC; bits.length < cap; pad ^= 0xEC ^ 0x11) put(pad, 8);
+      var data = []; for (var i = 0; i < bits.length; i += 8) { var x = 0; for (var k = 0; k < 8; k++) x = (x << 1) | bits[i + k]; data.push(x); }
+      // split into blocks + Reed-Solomon, then interleave
+      var nb = BLK[e][v], el = ECC[e][v], raw = Math.floor(numRaw(v) / 8), nShort = nb - raw % nb, shortLen = Math.floor(raw / nb);
+      var blocks = [], dv = divisor(el), off = 0;
+      for (i = 0; i < nb; i++) { var dat = data.slice(off, off + shortLen - el + (i < nShort ? 0 : 1)); off += dat.length;
+        var ec = remainder(dat, dv); if (i < nShort) dat.push(0); blocks.push(dat.concat(ec)); }
+      var cw = [];
+      for (i = 0; i < blocks[0].length; i++) for (var j = 0; j < blocks.length; j++) if (i !== shortLen - el || j >= nShort) cw.push(blocks[j][i]);
+      // build the matrix
+      var size = v * 4 + 17, mod = [], fn = [];
+      for (i = 0; i < size; i++) { mod.push(new Array(size).fill(false)); fn.push(new Array(size).fill(false)); }
+      function setF(x, y, d){ mod[y][x] = d; fn[y][x] = true; }
+      for (i = 0; i < size; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+      function finder(cx, cy){ for (var dy = -4; dy <= 4; dy++) for (var dx = -4; dx <= 4; dx++) { var d = Math.max(Math.abs(dx), Math.abs(dy)), x = cx + dx, y = cy + dy;
+        if (x >= 0 && x < size && y >= 0 && y < size) setF(x, y, d !== 2 && d !== 4); } }
+      finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+      var al = [];
+      if (v > 1) { var na = Math.floor(v / 7) + 2, step = v === 32 ? 26 : Math.ceil((v * 4 + 4) / (na * 2 - 2)) * 2; al = [6];
+        for (var pos = size - 7; al.length < na; pos -= step) al.splice(1, 0, pos); }
+      al.forEach(function(ax, ii){ al.forEach(function(ay, jj){
+        if ((ii === 0 && jj === 0) || (ii === 0 && jj === al.length - 1) || (ii === al.length - 1 && jj === 0)) return;
+        for (var dy = -2; dy <= 2; dy++) for (var dx = -2; dx <= 2; dx++) setF(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1); }); });
+      function formatBits(mask){ var d = (FMT[e] << 3) | mask, r = d; for (var q = 0; q < 10; q++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+        var b = ((d << 10) | r) ^ 0x5412, bit = function(n){ return ((b >>> n) & 1) !== 0; };
+        for (q = 0; q <= 5; q++) setF(8, q, bit(q));
+        setF(8, 7, bit(6)); setF(8, 8, bit(7)); setF(7, 8, bit(8));
+        for (q = 9; q < 15; q++) setF(14 - q, 8, bit(q));
+        for (q = 0; q < 8; q++) setF(size - 1 - q, 8, bit(q));
+        for (q = 8; q < 15; q++) setF(8, size - 15 + q, bit(q));
+        setF(8, size - 8, true); }
+      formatBits(0);
+      if (v >= 7) { var r = v; for (i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25); var vb = (v << 12) | r;
+        for (i = 0; i < 18; i++) { var c = ((vb >>> i) & 1) !== 0, a = size - 11 + i % 3, bb = Math.floor(i / 3); setF(a, bb, c); setF(bb, a, c); } }
+      // place data bits in the zig-zag order
+      var bi = 0;
+      for (var right = size - 1; right >= 1; right -= 2) { if (right === 6) right = 5;
+        for (var vert = 0; vert < size; vert++) for (j = 0; j < 2; j++) { var xx = right - j, up = ((right + 1) & 2) === 0, yy = up ? size - 1 - vert : vert;
+          if (!fn[yy][xx] && bi < cw.length * 8) { mod[yy][xx] = ((cw[bi >>> 3] >>> (7 - (bi & 7))) & 1) !== 0; bi++; } } }
+      var masks = [function(x, y){ return (x + y) % 2 === 0; }, function(x, y){ return y % 2 === 0; }, function(x){ return x % 3 === 0; },
+        function(x, y){ return (x + y) % 3 === 0; }, function(x, y){ return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; },
+        function(x, y){ return x * y % 2 + x * y % 3 === 0; }, function(x, y){ return (x * y % 2 + x * y % 3) % 2 === 0; },
+        function(x, y){ return ((x + y) % 2 + x * y % 3) % 2 === 0; }];
+      function applyMask(m){ for (var y = 0; y < size; y++) for (var x = 0; x < size; x++) if (!fn[y][x] && masks[m](x, y)) mod[y][x] = !mod[y][x]; }
+      function penalty(){ var p = 0, x, y, run, dark = 0;
+        function lines(get){ for (var a = 0; a < size; a++) { run = 1; for (var b = 1; b < size; b++) { if (get(a, b) === get(a, b - 1)) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1; }
+          for (b = 0; b + 6 < size; b++) { if (get(a, b) && !get(a, b + 1) && get(a, b + 2) && get(a, b + 3) && get(a, b + 4) && !get(a, b + 5) && get(a, b + 6)) {
+            var lb = true, la = true; for (var k = 1; k <= 4; k++) { if (b - k >= 0 && get(a, b - k)) lb = false; if (b + 6 + k < size && get(a, b + 6 + k)) la = false; }
+            if (lb || la) p += 40; } } } }
+        lines(function(a, b){ return mod[a][b]; }); lines(function(a, b){ return mod[b][a]; });
+        for (y = 0; y < size - 1; y++) for (x = 0; x < size - 1; x++) { var cc = mod[y][x]; if (cc === mod[y][x + 1] && cc === mod[y + 1][x] && cc === mod[y + 1][x + 1]) p += 3; }
+        for (y = 0; y < size; y++) for (x = 0; x < size; x++) if (mod[y][x]) dark++;
+        p += Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10; return p; }
+      var best = 0, bestP = Infinity;
+      for (var m = 0; m < 8; m++) { applyMask(m); formatBits(m); var pp = penalty(); if (pp < bestP) { bestP = pp; best = m; } applyMask(m); }
+      applyMask(best); formatBits(best);
+      return {size: size, version: v, mask: best, modules: mod};
+    }
+    function svg(text, px){
+      var q = encode(text, 1), n = q.size + 8, d = "";
+      for (var y = 0; y < q.size; y++) for (var x = 0; x < q.size; x++) if (q.modules[y][x]) d += "M" + (x + 4) + " " + (y + 4) + "h1v1h-1z";
+      return '<svg viewBox="0 0 ' + n + ' ' + n + '" width="' + (px || 220) + '" height="' + (px || 220) +
+        '" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect width="100%" height="100%" fill="#fff"/><path d="' + d + '" fill="#000"/></svg>';
+    }
+    return {encode: encode, svg: svg};
+  })();
+  var state = null, selected = [], currentOffer = null, seenOffers = {}, seenTexts = {}, seenDone = {}, sending = false, guestActive = false, firstLoad = true;
+  var isLocal = ["localhost","127.0.0.1","::1","[::1]"].indexOf(location.hostname) >= 0;
+  var stageSeed = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  var guestPin = "";
+  var browserId = (function(){ try { var k = "landrop_sender_id", v = localStorage.getItem(k);
+      if (!v) { v = "browser-" + Math.random().toString(36).slice(2) + Date.now().toString(36); localStorage.setItem(k, v); } return v; }
+    catch (e) { return "browser-" + stageSeed; } })();
+
+  function fmtBytes(n){ n = n || 0; if (n < 1024) return n + " B"; var u = ["KB","MB","GB","TB"], i = -1; do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1); return n.toFixed(n >= 100 ? 0 : 1) + " " + u[i]; }
+  function fmtSpeed(bps){ return ((bps || 0) / (1024 * 1024)).toFixed(2) + " MB/s"; }
+  function fmtEta(sec){ if (sec == null || !isFinite(sec)) return ""; sec = Math.max(0, Math.round(sec)); if (sec < 60) return sec + "s left";
+    if (sec < 3600) return Math.floor(sec / 60) + "m " + (sec % 60) + "s left"; return Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m left"; }
+  function fmtLeft(sec){ sec = Math.max(0, Math.round(sec || 0)); if (sec < 60) return sec + "s"; if (sec < 3600) return Math.floor(sec / 60) + "m " + (sec % 60) + "s"; return Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m"; }
+  function osIcon(os){ os = (os || "").toLowerCase(); if (os.indexOf("win") >= 0) return "&#129695;"; if (os.indexOf("mac") >= 0 || os.indexOf("darwin") >= 0) return "&#128187;"; if (os.indexOf("linux") >= 0) return "&#128039;"; if (os.indexOf("phone") >= 0 || os.indexOf("ios") >= 0 || os.indexOf("android") >= 0 || os.indexOf("browser") >= 0) return "&#128241;"; return "&#128421;"; }
+  function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+  function linkify(t){ return esc(t).replace(/\bhttps?:\/\/[^\s<>"']+/gi, function(u){ return '<a href="' + u + '" target="_blank" rel="noopener noreferrer">' + u + '</a>'; }); }
+  var toastTimer; function toast(msg){ var t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.style.display = "none"; }, 3500); }
+  function muted(){ return !!(state && state.settings && state.settings.notifications_muted); }
+  function copyText(t, label){
+    function fallback(){ var ta = document.createElement("textarea"); ta.value = t; document.body.appendChild(ta); ta.select();
+      var ok = false; try { ok = document.execCommand("copy"); } catch (e) {} document.body.removeChild(ta); toast(ok ? (label || "Copied") : t); }
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(function(){ toast(label || "Copied"); }, fallback); else fallback();
+  }
+
+  // ---------- chime + web notifications (respect the Mute setting) ----------
+  function chime(){
+    if (muted()) return;
+    try {
+      var ctx = new (window.AudioContext || window.webkitAudioContext)();
+      [880, 1318.5].forEach(function(f, i){ var o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = f; o.type = "sine";
+        var t0 = ctx.currentTime + i * 0.15; g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.25, t0 + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.4); o.connect(g); g.connect(ctx.destination); o.start(t0); o.stop(t0 + 0.45); });
+    } catch(e) {}
+    if (navigator.vibrate) try { navigator.vibrate([120, 60, 120]); } catch(e) {}
+  }
+  function webNotify(title, body){
+    if (muted()) return;
+    var old = document.title; document.title = "\uD83D\uDCE9 " + title + " - LanDrop"; setTimeout(function(){ document.title = old; }, 4000);
+    // the native desktop app shows OS notifications itself; only use Web Notifications in a normal browser tab
+    if (state && state.settings && state.settings.native) return;
+    try { if (window.Notification && Notification.permission === "granted" && document.hidden) new Notification(title, {body: body || ""}); } catch (e) {}
+  }
+  function askNotifyPermission(){ try { if (window.Notification && Notification.permission === "default") Notification.requestPermission(); } catch (e) {} }
+  document.addEventListener("click", function once(){ document.removeEventListener("click", once); if (isLocal) askNotifyPermission(); });
+
+  function api(path, opts){ return fetch(path, opts).then(function(r){ return r.json().catch(function(){ return {}; }).then(function(j){
+      if (!r.ok) { var e = new Error(j.error || ("HTTP " + r.status)); e.status = r.status; e.body = j; throw e; } return j; }); }); }
+  function postJSON(path, obj, headers){ var h = {"Content-Type": "application/json"}; for (var k in (headers || {})) h[k] = headers[k];
+    return api(path, {method: "POST", headers: h, body: JSON.stringify(obj || {})}); }
+  function pinHeaders(){ return guestPin ? {"X-LanDrop-Pin": guestPin} : {}; }
+
+  // ---------- Quick-Connect QR ----------
+  var qrCache = {};
+  function qrSVG(text, px){ var k = px + "|" + text; if (!qrCache[k]) { try { qrCache[k] = QR.svg(text, px); } catch (e) { qrCache[k] = ""; } } return qrCache[k]; }
+  function openQR(url, title, sub){
+    $("qr-title").textContent = title || "Quick-Connect";
+    $("qr-sub").textContent = sub || "Scan with your phone camera on the same WiFi to send files to this computer";
+    $("qr-box").innerHTML = qrSVG(url, 260); $("qr-url").textContent = url; $("qr-copy").dataset.url = url;
+    $("qrmodal").classList.add("show");
+  }
+  function showQuickConnect(){
+    function go(){ openQR(state.self.url, "Quick-Connect", "Scan with your phone camera on the same WiFi to send files to " + state.self.name); }
+    if (state) go(); else refresh().then(function(){ if (state) go(); });
+  }
+  $("showqr").onclick = showQuickConnect;
+  $("qr-close").onclick = function(){ $("qrmodal").classList.remove("show"); };
+  $("qr-copy").onclick = function(){ copyText($("qr-copy").dataset.url || "", "Link copied"); };
+  $("qrmodal").addEventListener("click", function(e){ if (e.target === $("qrmodal")) $("qrmodal").classList.remove("show"); });
+  window.LanDrop = {showQR: showQuickConnect, refresh: function(){ return refresh(); }};
+
+  // ---------- PIN prompt (phones / browsers sending to a PIN-protected computer) ----------
+  var pinResolve = null;
+  function askPin(msg){
+    return new Promise(function(res){ pinResolve = res; $("pin-sub").textContent = msg || "Enter the PIN shown in LanDrop's settings on the receiving computer.";
+      $("pin-in").value = ""; $("pinmodal").classList.add("show"); setTimeout(function(){ $("pin-in").focus(); }, 50); });
+  }
+  function pinDone(v){ $("pinmodal").classList.remove("show"); var r = pinResolve; pinResolve = null; if (r) r(v); }
+  $("pin-ok").onclick = function(){ pinDone($("pin-in").value.trim()); };
+  $("pin-cancel").onclick = function(){ pinDone(null); };
+  $("pin-in").addEventListener("keydown", function(e){ if (e.key === "Enter") $("pin-ok").click(); });
+  function withPin(fn){
+    return fn().catch(function(e){
+      if (e.status !== 401) throw e;
+      return askPin(guestPin ? "That PIN was not accepted. Try again." : null).then(function(p){
+        if (p == null || p === "") throw new Error("PIN required");
+        guestPin = p; return withPin(fn);
+      });
+    });
+  }
+
+  // ---------- file + folder selection ----------
+  // each entry: {file: File, path: "Folder/sub/name.ext" or "" for a loose file}
+  function cleanRel(p){ p = String(p || "").replace(/\\/g, "/").replace(/^\/+/, ""); var parts = p.split("/").filter(function(x){ return x && x !== "." && x !== ".."; }); return parts.join("/"); }
+  function addEntry(f, rel){ rel = cleanRel(rel); if (rel.indexOf("/") < 0) rel = ""; selected.push({file: f, path: rel}); }
+  function addFiles(list){ for (var i = 0; i < list.length; i++) addEntry(list[i], list[i].webkitRelativePath || ""); renderFiles(); }
+  function readAllEntries(reader){
+    return new Promise(function(res){ var all = [];
+      (function more(){ reader.readEntries(function(batch){ if (!batch.length) return res(all); all = all.concat(Array.prototype.slice.call(batch)); more(); }, function(){ res(all); }); })(); });
+  }
+  function walkEntry(entry){
+    if (!entry) return Promise.resolve();
+    if (entry.isFile) return new Promise(function(res){ entry.file(function(f){ addEntry(f, entry.fullPath || f.name); res(); }, function(){ res(); }); });
+    if (entry.isDirectory) return readAllEntries(entry.createReader()).then(function(kids){
+      return kids.reduce(function(p, k){ return p.then(function(){ return walkEntry(k); }); }, Promise.resolve()); });
+    return Promise.resolve();
+  }
+  function addFromDataTransfer(dt){
+    var items = dt.items, entries = [];
+    if (items && items.length && items[0].webkitGetAsEntry) {
+      for (var i = 0; i < items.length; i++) { var en = items[i].kind === "file" ? items[i].webkitGetAsEntry() : null; if (en) entries.push(en); }
+    }
+    if (!entries.length) { addFiles(dt.files); return Promise.resolve(); }
+    return entries.reduce(function(p, en){ return p.then(function(){ return walkEntry(en); }); }, Promise.resolve()).then(renderFiles);
+  }
+  var drop = $("drop");
+  $("pickfiles").onclick = function(e){ e.stopPropagation(); $("picker").click(); };
+  $("pickfolder").onclick = function(e){ e.stopPropagation(); $("folderpicker").click(); };
+  $("picker").addEventListener("change", function(e){ addFiles(e.target.files); e.target.value = ""; });
+  $("folderpicker").addEventListener("change", function(e){ addFiles(e.target.files); e.target.value = ""; });
+  ["dragenter", "dragover"].forEach(function(ev){ drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.add("hover"); }); });
+  ["dragleave", "drop"].forEach(function(ev){ drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.remove("hover"); }); });
+  drop.addEventListener("drop", function(e){ addFromDataTransfer(e.dataTransfer); });
+  window.addEventListener("dragover", function(e){ e.preventDefault(); });
+  window.addEventListener("drop", function(e){ e.preventDefault(); });
+  function renderFiles(){
+    if (!selected.length) { $("filelist").innerHTML = ""; return; }
+    var folders = {}, loose = [];
+    selected.forEach(function(s){ if (s.path) { var top = s.path.split("/")[0]; folders[top] = folders[top] || {n: 0, b: 0}; folders[top].n++; folders[top].b += s.file.size; } else loose.push(s.file); });
+    var lines = Object.keys(folders).map(function(k){ return "&#128193; " + esc(k) + "/ (" + folders[k].n + " files, " + fmtBytes(folders[k].b) + ")"; });
+    loose.forEach(function(f){ lines.push(esc(f.name) + " (" + fmtBytes(f.size) + ")"); });
+    $("filelist").innerHTML = lines.join("<br>") + '<br><a href="#" id="clearfiles" style="color:#9cc2ff">clear selection</a>';
+    $("clearfiles").onclick = function(e){ e.preventDefault(); e.stopPropagation(); selected = []; renderFiles(); };
+  }
+  function stageFiles(files){
+    var sid = (stageSeed + Math.random().toString(36).slice(2, 8)).replace(/[^a-z0-9]/gi, "").slice(0, 40);
+    var chain = Promise.resolve();
+    files.forEach(function(s){
+      chain = chain.then(function(){
+        var q = "/api/stage?stage=" + encodeURIComponent(sid) + "&name=" + encodeURIComponent(s.file.name) + (s.path ? "&path=" + encodeURIComponent(s.path) : "");
+        return fetch(q, {method: "POST", body: s.file}).then(function(r){ if (!r.ok) throw new Error("Could not prepare " + (s.path || s.file.name)); });
+      });
+    });
+    return chain.then(function(){ return sid; });
+  }
+
+  // ---------- sending from this computer to a peer ----------
+  function stageAndSend(target){
+    if (!isLocal) return guestSend();
+    if (sending) return toast("Please wait for the current send to start");
+    if (!selected.length) { toast("Choose or drop files/folders first, then click a device"); return; }
+    sending = true;
+    var files = selected.slice(), pin = $("sendpin").value.trim();
+    toast("Preparing " + files.length + " file(s)\u2026");
+    stageFiles(files).then(function(sid){ target.stage = sid; if (pin) target.pin = pin; return postJSON("/api/send", target); })
+      .then(function(){ selected = []; renderFiles(); toast("Offer sent \u2014 waiting for the other device to accept"); })
+      .catch(function(e){ toast("Send failed: " + e.message); })
+      .then(function(){ sending = false; refresh(); });
+  }
+
+  // ---------- guest mode: a phone/browser sends files TO this computer ----------
+  function guessDevice(){ var ua = navigator.userAgent; if (/iPhone/.test(ua)) return "iPhone"; if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+    if (/Android/.test(ua)) return "Android device"; if (/Macintosh/.test(ua)) return "Mac (browser)"; if (/Windows/.test(ua)) return "Windows (browser)"; return "Browser"; }
+  var guestXHR = null, guestCancelled = false;
+  function showGuestStatus(status, files, idx, frac, speed, eta){
+    guestActive = status === "waiting" || status === "transferring";
+    var pct = status === "completed" ? 100 : Math.round(((idx || 0) + (frac || 0)) / files.length * 100);
+    $("transfers").innerHTML = '<div class="item"><div class="top"><b>Sending ' + files.length + ' file(s) to ' + esc(state ? state.self.name : "this computer") + '</b><span class="tag ' + status + '">' + esc(status) + '</span></div>' +
+      '<div class="bar"><div style="width:' + pct + '%"></div></div><div class="meta"><span>' + pct + '%' + (eta != null ? ' &middot; ' + fmtEta(eta) : '') + '</span><span>' + (speed ? fmtSpeed(speed) : "") + '</span></div>' +
+      (guestActive ? '<div class="acts"><button class="bad small" id="guestcancel">Cancel</button></div>' : '') + '</div>';
+    var c = $("guestcancel"); if (c) c.onclick = function(){ guestCancelled = true; if (guestXHR) guestXHR.abort(); };
+  }
+  function guestSend(){
+    if (sending) return;
+    if (!selected.length) { toast("Choose files first"); return; }
+    sending = true; guestCancelled = false;
+    var files = selected.slice();
+    var offer = { sender_id: browserId, sender_name: guessDevice(), sender_os: "Browser",
+                  files: files.map(function(s){ var m = {name: s.file.name, size: s.file.size}; if (s.path) m.path = s.path; return m; }) };
+    var total = files.reduce(function(a, s){ return a + s.file.size; }, 0);
+    withPin(function(){ return postJSON("/api/offer", offer, pinHeaders()); }).then(function(o){
+      selected = []; renderFiles();
+      toast("Waiting for " + (state ? state.self.name : "the computer") + " to accept\u2026");
+      showGuestStatus("waiting", files);
+      function waitLoop(){
+        if (guestCancelled) return Promise.resolve(false);
+        return fetch("/api/offer/" + encodeURIComponent(o.offer_id)).then(function(r){ return r.json(); }).then(function(s){
+          if (s.status === "accepted") return true;
+          if (s.status === "declined" || s.status === "expired" || s.status === "cancelled" || !s.status) { showGuestStatus(s.status || "failed", files); return false; }
+          return new Promise(function(res){ setTimeout(res, 700); }).then(waitLoop);
+        });
+      }
+      return waitLoop().then(function(ok){
+        if (!ok) { if (guestCancelled) showGuestStatus("cancelled", files); return; }
+        var chain = Promise.resolve(), done = 0, t0 = Date.now();
+        files.forEach(function(s, i){
+          chain = chain.then(function(){
+            return new Promise(function(res, rej){
+              var x = new XMLHttpRequest(); guestXHR = x;
+              x.open("POST", "/api/upload/" + encodeURIComponent(o.offer_id) + "/" + i);
+              x.setRequestHeader("Content-Type", "application/octet-stream");
+              x.setRequestHeader("X-Filename", encodeURIComponent(s.file.name));
+              if (guestPin) x.setRequestHeader("X-LanDrop-Pin", guestPin);
+              x.upload.onprogress = function(e){ if (!e.lengthComputable) return; var sent = done + e.loaded, el = (Date.now() - t0) / 1000 || 1, sp = sent / el;
+                showGuestStatus("transferring", files, i, e.loaded / (e.total || 1), sp, sp > 0 ? (total - sent) / sp : null); };
+              x.onload = function(){ if (x.status === 200) { done += s.file.size; res(); } else rej(new Error(x.status === 410 ? "cancelled by the receiver" : "upload failed (" + x.status + ")")); };
+              x.onerror = function(){ rej(new Error("network error")); };
+              x.onabort = function(){ rej(new Error("cancelled")); };
+              x.send(s.file);
+            });
+          });
+        });
+        return chain.then(function(){ showGuestStatus("completed", files); toast("Sent!"); },
+          function(e){ showGuestStatus(guestCancelled ? "cancelled" : "failed", files); throw e; });
+      });
+    }).catch(function(e){ toast("Failed: " + e.message); }).then(function(){ sending = false; guestXHR = null; });
+  }
+  $("sendhere").onclick = guestSend;
+
+  $("manualsend").onclick = function(){
+    var addr = $("manual").value.trim(); if (!addr) return toast("Enter IP:Port");
+    stageAndSend({address: addr});
+  };
+  $("manual").addEventListener("keydown", function(e){ if (e.key === "Enter") $("manualsend").click(); });
+
+  // ---------- Send to Phone (share links) ----------
+  $("sharebtn").onclick = function(){
+    if (!selected.length) return toast("Choose or drop files/folders first");
+    if (sending) return;
+    sending = true;
+    var files = selected.slice();
+    toast("Preparing phone link\u2026");
+    stageFiles(files).then(function(sid){
+      return postJSON("/api/share", {stage: sid, expiry_minutes: parseInt($("shareexpiry").value, 10) || 30, one_time: $("shareonce").checked});
+    }).then(function(r){ selected = []; renderFiles(); openQR(r.url, "Send to Phone", "Scan to download " + (r.share ? r.share.name : "") + " on your phone"); })
+      .catch(function(e){ toast("Could not create link: " + e.message); }).then(function(){ sending = false; refresh(); });
+  };
+  function renderShares(){
+    var sh = (state.shares || []);
+    if (!setHTML($("shares"), sh.map(function(s){
+      var live = s.status === "active";
+      var what = s.kind === "text" ? "Text: " + (s.preview || "") : (s.kind === "zip" ? "&#128193; " : "") + esc(s.name) + " &middot; " + fmtBytes(s.size) + (s.files > 1 ? " &middot; " + s.files + " files" : "");
+      return '<div class="item share"><div class="mini" data-url="' + esc(s.url) + '" title="Show large QR">' + (live ? qrSVG(s.url, 84) : "") + '</div><div class="sgrow">' +
+        '<div class="top"><b style="word-break:break-word">' + (s.kind === "text" ? esc(what) : what) + '</b><span class="tag ' + esc(s.status) + '">' + esc(s.status) + '</span></div>' +
+        '<div class="surl">' + esc(s.url) + '</div>' +
+        '<div class="meta"><span>' + (live ? "Expires in " + fmtLeft(s.expires_in) : "Ended") + (s.one_time ? " &middot; one-time" : "") + ' &middot; ' + s.downloads + ' download(s)</span></div>' +
+        (live ? '<div class="acts"><button class="secondary small" data-copy="' + esc(s.url) + '">Copy link</button><button class="bad small" data-revoke="' + esc(s.token) + '">Revoke</button></div>' : '') +
+        '</div></div>';
+    }).join(""))) return;
+    Array.prototype.forEach.call($("shares").querySelectorAll("[data-revoke]"), function(b){ b.onclick = function(){
+      postJSON("/api/share/revoke", {token: b.dataset.revoke}).then(function(){ toast("Link revoked"); }).catch(function(e){ toast(e.message); }).then(refresh); }; });
+    Array.prototype.forEach.call($("shares").querySelectorAll("[data-copy]"), function(b){ b.onclick = function(){ copyText(b.dataset.copy, "Link copied"); }; });
+    Array.prototype.forEach.call($("shares").querySelectorAll(".mini[data-url]"), function(b){ b.onclick = function(){ if (b.innerHTML) openQR(b.dataset.url, "Send to Phone", "Scan to download on your phone"); }; });
+  }
+
+  // ---------- Quick Text / Link ----------
+  function renderTextTargets(){
+    var sel = $("texttarget"); if (!isLocal) return;
+    var cur = sel.value, peers = state.peers || [];
+    var opts = peers.map(function(p){ return '<option value="peer:' + esc(p.id) + '">' + esc(p.name) + '</option>'; });
+    if (peers.length > 1) opts.push('<option value="all">All devices (' + peers.length + ')</option>');
+    opts.push('<option value="phone">Phone (QR link)</option>');
+    var html = opts.join(""); if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    if (cur && Array.prototype.some.call(sel.options, function(o){ return o.value === cur; })) sel.value = cur;
+  }
+  $("textsend").onclick = function(){
+    var text = $("textin").value; if (!text.trim()) return toast("Type some text first");
+    var done = function(msg){ $("textin").value = ""; toast(msg); refresh(); };
+    if (!isLocal) {
+      return withPin(function(){ return postJSON("/api/text", {sender_id: browserId, sender_name: guessDevice(), sender_os: "Browser", text: text}, pinHeaders()); })
+        .then(function(){ done("Text sent to " + (state ? state.self.name : "the computer")); }).catch(function(e){ toast("Failed: " + e.message); });
+    }
+    var t = $("texttarget").value, pin = $("sendpin").value.trim();
+    if (t === "phone") {
+      return postJSON("/api/share", {text: text, expiry_minutes: parseInt($("shareexpiry").value, 10) || 30, one_time: $("shareonce").checked})
+        .then(function(r){ $("textin").value = ""; refresh(); openQR(r.url, "Text to Phone", "Scan to open this text on your phone"); }).catch(function(e){ toast(e.message); });
+    }
+    if (!t) return toast("No devices found yet");
+    var body = {text: text}; if (pin) body.pin = pin;
+    if (t === "all") body.all = true; else body.peer_id = t.slice(5);
+    postJSON("/api/text/send", body).then(function(r){ done("Text sent"); })
+      .catch(function(e){ toast(e.status === 401 ? "That device needs a PIN \u2014 enter it in the Receiver PIN box" : "Failed: " + e.message); refresh(); });
+  };
+  function renderTexts(){
+    var tx = state.texts || [];
+    if (!setHTML($("texts"), tx.map(function(x){
+      return '<div class="item"><div class="top"><span>' + (x.direction === "sent" ? "&#11014; To " : "&#11015; From ") + esc(x.peer) + '</span><span class="meta" style="margin:0">' + new Date(x.time * 1000).toLocaleTimeString() + '</span></div>' +
+        '<div class="text-body">' + linkify(x.text) + '</div><div class="acts"><button class="secondary small" data-copytext="' + esc(x.id) + '">Copy</button>' +
+        (x.is_link && /^https?:\/\//i.test(x.text.trim()) ? '<a href="' + esc(x.text.trim()) + '" target="_blank" rel="noopener noreferrer"><button class="small">Open link</button></a>' : '') + '</div></div>';
+    }).join(""))) return;
+    Array.prototype.forEach.call($("texts").querySelectorAll("[data-copytext]"), function(b){ b.onclick = function(){
+      var it = tx.filter(function(x){ return x.id === b.dataset.copytext; })[0]; if (it) copyText(it.text, "Text copied"); }; });
+  }
+
+  function setHTML(el, html){ if (el.dataset.last === html) return false; el.dataset.last = html; el.innerHTML = html; return true; }
+
+  // ---------- incoming offers (receiver modal) ----------
+  function respond(action){
+    if (!currentOffer) return;
+    var oid = currentOffer.offer_id, trust = $("m-trust").checked;
+    $("overlay").classList.remove("show"); currentOffer = null;
+    postJSON("/api/offer/" + encodeURIComponent(oid) + "/" + action, {trust: trust}).catch(function(e){ toast(e.message); }).then(refresh);
+  }
+  $("m-accept").onclick = function(){ respond("accept"); };
+  $("m-decline").onclick = function(){ respond("decline"); };
+
+  function saveSettings(obj, okMsg){
+    return postJSON("/api/settings", obj).then(function(r){ if (r.settings && state) state.settings = r.settings; if (okMsg) toast(okMsg); fillSettings(); refresh(); return r; })
+      .catch(function(e){ toast(e.message); if (e.body && e.body.settings && state) { state.settings = e.body.settings; fillSettings(); } });
+  }
+  $("autoaccept").onchange = function(){ saveSettings({auto_accept_trusted: $("autoaccept").checked}); };
+  $("reveal").onclick = function(){ postJSON("/api/reveal").then(function(r){ toast("Saved files: " + r.save_dir); }).catch(function(e){ toast(e.message); }); };
+  $("copyurl").onclick = function(){ copyText($("myurl").textContent, "Copied " + $("myurl").textContent); };
+  function openInFolder(rel){ postJSON("/api/open-folder", {path: rel || ""}).catch(function(e){ toast(e.message); }); }
+  function cancelTransfer(body){ postJSON("/api/cancel", body).then(function(){ toast("Cancelled"); }).catch(function(e){ toast(e.message); }).then(refresh); }
+
+  // ---------- render ----------
+  function renderPeers(){
+    var box = $("peers");
+    if (!isLocal) { box.innerHTML = ""; return; }
+    var peers = state.peers || [];
+    var html = !peers.length ? '<div class="empty">Searching for nearby LanDrop devices&hellip;<br><span style="font-size:12px">Open LanDrop on your other computer, on the same WiFi/LAN.</span></div>' :
+      peers.map(function(p){ return '<div class="peer" data-id="' + esc(p.id) + '">' + (p.trusted ? '<span class="star" title="Trusted">&#9733;</span>' : '') + '<div class="icon">' + osIcon(p.os) + '</div><div class="pname">' + esc(p.name) + '</div><div class="pmeta">' + esc(p.os) + ' &middot; ' + esc(p.ip) + ':' + p.port + (p.scheme === "https" ? ' &middot; &#128274;' : '') + '</div></div>'; }).join("");
+    if (!setHTML(box, html)) return;
+    Array.prototype.forEach.call(box.querySelectorAll(".peer"), function(el){
+      el.onclick = function(){ stageAndSend({peer_id: el.dataset.id}); };
+      ["dragenter", "dragover"].forEach(function(ev){ el.addEventListener(ev, function(e){ e.preventDefault(); e.stopPropagation(); el.classList.add("hover"); }); });
+      el.addEventListener("dragleave", function(){ el.classList.remove("hover"); });
+      el.addEventListener("drop", function(e){ e.preventDefault(); e.stopPropagation(); el.classList.remove("hover");
+        addFromDataTransfer(e.dataTransfer).then(function(){ if (selected.length) stageAndSend({peer_id: el.dataset.id}); }); });
+    });
+  }
+
+  function shaBadge(v){
+    if (v === "verified") return '<span class="sha verified" title="Sender and receiver SHA-256 match">Verified (SHA-256)</span>';
+    if (v === "mismatch") return '<span class="sha mismatch" title="File was rejected: hashes differ">SHA-256 MISMATCH</span>';
+    return '<span class="sha unchecked" title="Sender provided no SHA-256 (e.g. a phone browser)">SHA-256 computed, not sender-verified</span>';
+  }
+  function ago(sec){ if (sec == null) return "never"; sec = Math.round(sec); if (sec < 3) return "just now"; if (sec < 90) return sec + "s ago"; return Math.round(sec / 60) + "m ago"; }
+  function renderDevices(){
+    if (!isLocal) return;
+    var ds = state.devices || [];
+    $("devcount").textContent = ds.length ? "(" + ds.length + ")" : "";
+    var s = state.self;
+    var note = $("portnote");
+    if (s && s.port_fallback) { note.style.display = "block"; note.textContent = "Port " + s.default_port + " was busy (another LanDrop is probably running), so this one is using port " + s.port + ". Other devices find it automatically over UDP " + s.discovery_port + "."; }
+    else note.style.display = "none";
+    var html = !ds.length ? '<div class="empty">No other devices yet &mdash; open LanDrop on another computer or a phone browser on this WiFi.</div>' : ds.map(function(d){
+      var st = (d.status || "").toLowerCase(), a = d.activity, act = "";
+      if (a) {
+        var verb = a.direction === "sending" ? "Sending" : "Receiving";
+        var what = a.state === "waiting" || a.state === "offering" ? "waiting for the other side to accept" : (a.state === "accepted" && !a.bytes ? "accepted, waiting for data" : fmtBytes(a.bytes) + " / " + fmtBytes(a.total));
+        act = '<div class="dact">' + verb + ' ' + esc(a.file || "") + (a.files > 1 ? ' (+' + (a.files - 1) + ' more)' : '') + ' &middot; ' + what + '</div><div class="bar"><div style="width:' + (a.progress || 0) + '%"></div></div>';
+      } else if (d.detail) act = '<div class="dact">' + esc(d.detail) + '</div>';
+      var where = esc(d.ip) + (d.port ? ':' + d.port : '');
+      var trustBtn = d.id ? '<div class="acts"><button class="secondary small" data-trust="' + esc(d.id) + '" data-name="' + esc(d.name) + '" data-on="' + (d.trusted ? 1 : 0) + '">' + (d.trusted ? "Untrust" : "Trust this device") + '</button></div>' : '';
+      return '<div class="dev s-' + st + '" data-status="' + esc(d.status) + '"><div class="dtop"><div class="dicon">' + osIcon(d.os) + '</div><div class="dgrow"><div class="dname">' + esc(d.name) + '</div><div class="dmeta">' + where + ' &middot; ' + esc(d.os) + ' &middot; seen ' + ago(d.seen_ago) + '</div></div>' +
+        (d.trusted ? '<span class="badge trusted" title="Trusted device">&#9733; Trusted</span>' : '') + '<span class="badge ' + st + '">' + esc(d.status) + '</span></div>' + act + trustBtn + '</div>';
+    }).join("");
+    if (!setHTML($("devices"), html)) return;
+    Array.prototype.forEach.call($("devices").querySelectorAll("[data-trust]"), function(b){ b.onclick = function(){
+      if (b.dataset.on === "1") saveSettings({untrust: b.dataset.trust}, "Device untrusted");
+      else saveSettings({trust: {id: b.dataset.trust, name: b.dataset.name}}, "Device trusted");
+    }; });
+  }
+
+  function card(title, status, files, pct, speed, eta, note, actions){
+    return '<div class="item"><div class="top"><b>' + esc(title) + '</b><span class="tag ' + esc(status) + '">' + esc(status) + '</span></div>' +
+      '<div class="meta"><span>' + esc(files) + '</span></div><div class="bar"><div style="width:' + pct + '%"></div></div>' +
+      '<div class="meta"><span>' + pct + '% &middot; ' + esc(note) + '</span><span>' + (speed ? fmtSpeed(speed) + (eta != null ? ' &middot; ' + fmtEta(eta) : '') : "") + '</span></div>' +
+      (actions ? '<div class="acts">' + actions + '</div>' : '') + '</div>';
+  }
+  function topPath(f){ var p = f.saved_as || ""; if (f.path && p.indexOf("/") > 0) return p.split("/")[0]; return p; }
+  function renderTransfers(){
+    if (!isLocal) { if (!guestActive && !$("transfers").innerHTML.trim()) $("transfers").innerHTML = '<div class="empty">No active transfers</div>'; return; }
+    var items = [];
+    (state.incoming || []).forEach(function(o){
+      if (o.status === "pending" || o.status === "declined" || o.status === "expired") return;
+      var done = o.status === "completed", active = o.status === "accepted";
+      if ((done || o.status === "failed" || o.status === "cancelled") && o.age > 3600) return;
+      var pct = o.total ? Math.round(o.received / o.total * 100) : (done ? 100 : 0);
+      var names = o.files.map(function(f){ return f.saved_as || f.path || f.name; }).join(", ");
+      var note = fmtBytes(o.received) + " / " + fmtBytes(o.total);
+      if (done) note += " \u00b7 " + (o.verified === "verified" ? "Verified (SHA-256)" : o.verified === "mismatch" ? "SHA-256 MISMATCH" : "SHA-256 computed");
+      if (active && o.received === 0) note = "Accepted \u2014 waiting for sender\u2026";
+      if (o.auto) note += " \u00b7 auto-accepted (trusted)";
+      var acts = "";
+      if (active) acts = '<button class="bad small" data-cancel-offer="' + esc(o.offer_id) + '">Cancel</button>';
+      if (done) { var tops = {}; o.files.forEach(function(f){ var t = topPath(f); if (t) tops[t] = 1; });
+        var tl = Object.keys(tops); acts = tl.length ? '<button class="secondary small" data-open="' + esc(tl[0]) + '">Show in Folder</button>' : ""; }
+      var status = done ? "completed" : (active ? "transferring" : o.status);
+      items.push({t: o.age, html: card((done ? "Received from " : "Receiving from ") + o.sender_name, status, names, pct, active ? o.speed : 0, o.eta, note, acts)});
+    });
+    (state.outgoing || []).forEach(function(t){
+      var pct = t.total ? Math.round(t.sent / t.total * 100) : (t.status === "completed" ? 100 : 0);
+      var note = fmtBytes(t.sent) + " / " + fmtBytes(t.total);
+      if (t.status === "waiting" || t.status === "offering") note = "Waiting for " + t.peer_name + " to accept\u2026";
+      if (t.status === "completed") note += " \u00b7 " + (t.files.length && t.files.every(function(f){ return f.verify === "verified"; }) ? "Verified (SHA-256)" : "sent");
+      if (t.status === "declined") note = t.peer_name + " declined";
+      if (t.resumes && t.status === "transferring") note += " \u00b7 resumed " + t.resumes + "x";
+      if (t.error) note = t.error;
+      var live = t.status === "offering" || t.status === "waiting" || t.status === "transferring";
+      var acts = live ? '<button class="bad small" data-cancel-transfer="' + esc(t.transfer_id) + '">Cancel</button>' : "";
+      items.push({t: (Date.now() / 1000) - t.created, html: card("Sending to " + t.peer_name, t.status, t.files.map(function(f){ return f.path || f.name; }).join(", "), pct, t.status === "transferring" ? t.speed : 0, t.eta, note, acts)});
+    });
+    items.sort(function(a, b){ return a.t - b.t; });
+    var html = items.length ? items.map(function(x){ return x.html; }).join("") : '<div class="empty">No active transfers</div>';
+    if (!setHTML($("transfers"), html)) return;
+    Array.prototype.forEach.call($("transfers").querySelectorAll("[data-cancel-offer]"), function(b){ b.onclick = function(){ cancelTransfer({offer_id: b.dataset.cancelOffer}); }; });
+    Array.prototype.forEach.call($("transfers").querySelectorAll("[data-cancel-transfer]"), function(b){ b.onclick = function(){ cancelTransfer({transfer_id: b.dataset.cancelTransfer}); }; });
+    Array.prototype.forEach.call($("transfers").querySelectorAll("[data-open]"), function(b){ b.onclick = function(){ openInFolder(b.dataset.open); }; });
+  }
+  function renderHistory(){
+    if (!isLocal) return;
+    var h = state.history || [];
+    setHTML($("history"), h.length ? h.map(function(x){ return '<div class="item"><div class="top"><span>' + (x.direction === "sent" ? "&#11014; Sent to " : "&#11015; From ") + esc(x.peer) + '</span><span style="display:flex;gap:6px;align-items:center">' + ((x.status === "completed" || x.verified === "mismatch") ? shaBadge(x.verified) : "") + '<span class="tag ' + esc(x.status) + '">' + esc(x.status) + '</span></span></div>' +
+      '<div class="meta"><span>' + esc((x.files || []).join(", ")) + ' &middot; ' + fmtBytes(x.bytes || 0) + (x.error ? ' &middot; ' + esc(x.error) : '') + '</span><span>' + new Date(x.time * 1000).toLocaleString() + '</span></div></div>'; }).join("") : '<div class="empty">Nothing yet</div>');
+  }
+
+  // ---------- settings drawer ----------
+  function fillSettings(){
+    var s = state && state.settings; if (!s || !s.device_id) return;
+    $("s-name").value = s.device_name || ""; $("s-dir").value = s.save_dir || "";
+    $("s-auto").checked = !!s.auto_accept_trusted; $("autoaccept").checked = !!s.auto_accept_trusted;
+    $("s-pin").value = s.pin_code || ""; $("s-pin-on").checked = !!s.pin_enabled;
+    $("s-mute").checked = !!s.notifications_muted; $("s-tray").checked = !!s.minimize_to_tray; $("s-login").checked = !!s.launch_at_login;
+    $("s-https").checked = !!s.https_enabled;
+    $("s-fp").textContent = s.https_enabled && s.tls_fingerprint ? "Certificate SHA-256: " + s.tls_fingerprint : "";
+    $("s-tray-row").style.display = s.native && s.tray_available ? "flex" : "none";
+    $("s-dir-pick").style.display = s.folder_picker && window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder ? "inline-block" : "none";
+    var td = s.trusted_devices || [];
+    $("s-trusted").innerHTML = td.length ? td.map(function(d){ return '<div class="row" style="margin-top:6px"><span style="flex:1">&#9733; ' + esc(d.name || d.id) + '</span><button class="secondary small" data-untrust="' + esc(d.id) + '">Remove</button></div>'; }).join("") : "No trusted devices yet. Tick \u201cTrust this device\u201d when accepting files, or use Trust on a device card.";
+    Array.prototype.forEach.call($("s-trusted").querySelectorAll("[data-untrust]"), function(b){ b.onclick = function(){ saveSettings({untrust: b.dataset.untrust}, "Removed"); }; });
+    $("s-about").textContent = "LanDrop v" + (state.self.version || "") + " \u00b7 " + (s.edition || "") + " edition\nSettings: " + (s.config_file || "") + "\nDevice ID: " + s.device_id;
+  }
+  $("opensettings").onclick = function(){ fillSettings(); $("drawer").classList.add("show"); };
+  $("closesettings").onclick = function(){ $("drawer").classList.remove("show"); };
+  $("s-name-save").onclick = function(){ saveSettings({device_name: $("s-name").value.trim()}, "Name saved"); };
+  $("s-dir-save").onclick = function(){ saveSettings({save_dir: $("s-dir").value.trim()}, "Save folder updated"); };
+  $("s-dir-open").onclick = function(){ openInFolder(""); };
+  $("s-dir-pick").onclick = function(){
+    try { window.pywebview.api.pick_folder().then(function(p){ if (p) { $("s-dir").value = p; saveSettings({save_dir: p}, "Save folder updated"); } }); } catch (e) { toast("Folder picker unavailable"); }
+  };
+  $("s-auto").onchange = function(){ saveSettings({auto_accept_trusted: $("s-auto").checked}); };
+  $("s-pin-save").onclick = function(){ saveSettings({pin_code: $("s-pin").value.trim()}, "PIN saved"); };
+  $("s-pin-on").onchange = function(){ var on = $("s-pin-on").checked, body = {pin_enabled: on}; if (on && $("s-pin").value.trim()) body.pin_code = $("s-pin").value.trim();
+    saveSettings(body, on ? "PIN required for incoming files" : "PIN turned off"); };
+  $("s-mute").onchange = function(){ saveSettings({notifications_muted: $("s-mute").checked}); };
+  $("s-tray").onchange = function(){ saveSettings({minimize_to_tray: $("s-tray").checked}); };
+  $("s-login").onchange = function(){ saveSettings({launch_at_login: $("s-login").checked}, $("s-login").checked ? "LanDrop will start when you log in" : "Launch at login turned off"); };
+  $("s-https").onchange = function(){ saveSettings({https_enabled: $("s-https").checked}, $("s-https").checked ? "Local HTTPS on \u2014 phones should use the new https:// link" : "Local HTTPS off"); };
+  $("s-cleanup").onclick = function(){ postJSON("/api/cleanup-parts").then(function(r){ toast("Removed " + (r.removed || 0) + " partial file(s)"); }).catch(function(e){ toast(e.message); }); };
+
+  // ---------- notifications for new events ----------
+  function notifyNew(){
+    (state.texts || []).forEach(function(x){
+      if (seenTexts[x.id]) return; seenTexts[x.id] = true;
+      if (!firstLoad && x.direction === "received") { chime(); webNotify("Text from " + x.peer, x.text.slice(0, 120)); }
+    });
+    (state.incoming || []).forEach(function(o){
+      if (o.status !== "completed" || seenDone[o.offer_id]) return; seenDone[o.offer_id] = true;
+      if (!firstLoad) webNotify("Received " + o.files.length + " file(s)", "From " + o.sender_name);
+    });
+  }
+
+  function refresh(){
+    return api("/api/state").then(function(st){
+      state = st;
+      var s = state.self;
+      $("me").textContent = s.name + " \u00b7 " + s.os + " \u00b7 " + s.ip + ":" + s.port + (s.https ? " \u00b7 HTTPS" : "");
+      $("myurl").textContent = s.url;
+      $("savedir").textContent = isLocal ? "Saving received files to: " + s.save_dir : "";
+      $("hostname").textContent = s.name;
+      if (!isLocal) {
+        Array.prototype.forEach.call(document.querySelectorAll(".localonly"), function(el){ el.style.display = "none"; });
+        $("guestrow").style.display = "flex";
+        $("manualhint").textContent = "Files you send will appear on " + s.name + " after it accepts." + (s.pin_required ? " This computer asks for a PIN." : "");
+        $("sendtitle").textContent = "Send files to " + s.name;
+        $("texttitle").textContent = "Send text / link to " + s.name;
+        $("dropsub").textContent = "then tap the Send button below";
+      } else {
+        $("autoaccept").checked = !!state.auto_accept_trusted;
+        renderDevices(); renderPeers(); renderShares(); renderTextTargets(); renderHistory();
+        var pend = (state.incoming || []).filter(function(o){ return o.status === "pending"; }).sort(function(a, b){ return b.age - a.age; });
+        if (!currentOffer && pend.length) {
+          currentOffer = pend[0];
+          $("m-icon").innerHTML = osIcon(currentOffer.sender_os);
+          var folders = {}; currentOffer.files.forEach(function(f){ if (f.path) folders[f.path.split("/")[0]] = 1; });
+          var nf = Object.keys(folders).length;
+          $("m-title").textContent = currentOffer.sender_name + " wants to send you " + currentOffer.files.length + " file(s)" + (nf ? " in " + nf + " folder(s)" : "");
+          $("m-sub").textContent = currentOffer.sender_os + " \u00b7 " + currentOffer.sender_ip + " \u00b7 " + fmtBytes(currentOffer.total);
+          $("m-files").innerHTML = currentOffer.files.map(function(f){ return "<li>" + esc(f.path || f.name) + " (" + fmtBytes(f.size) + ")</li>"; }).join("");
+          $("m-trust").checked = false;
+          $("overlay").classList.add("show");
+          if (!seenOffers[currentOffer.offer_id]) { seenOffers[currentOffer.offer_id] = true; chime(); webNotify("Incoming files", currentOffer.sender_name + " wants to send you " + currentOffer.files.length + " file(s)"); }
+        } else if (currentOffer && !pend.some(function(o){ return o.offer_id === currentOffer.offer_id; })) {
+          $("overlay").classList.remove("show"); currentOffer = null;
+        }
+        notifyNew();
+        if (firstLoad) fillSettings();
+      }
+      renderTransfers(); renderTexts();
+      firstLoad = false;
+    }).catch(function(){});
+  }
+  refresh(); setInterval(refresh, 800);
+})();
+</script>
+</body>
+</html>

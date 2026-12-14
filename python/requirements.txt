@@ -1,0 +1,7 @@
+# LanDrop native desktop app (python/landrop_native.py) - build/run requirements.
+# The plain server (python/landrop.py) and browser-fallback/ need none of these (standard library only).
+pywebview>=5.0        # native window (WebKit on macOS, Edge WebView2 on Windows)
+pystray>=0.19         # menu bar / system tray icon (optional at runtime: falls back gracefully)
+Pillow>=10.0          # tray icon image
+cryptography>=42      # Local HTTPS certificate (optional: falls back to the openssl command)
+pyinstaller>=6.0      # packaging into LanDrop.app / LanDropNative.exe
