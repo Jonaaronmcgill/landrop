@@ -49,7 +49,7 @@ try:
 except ImportError:  # pragma: no cover - Python built without OpenSSL
     ssl = None
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DISCOVERY_PORT = 45845
 DEFAULT_HTTP_PORT = 45846
 BEACON_INTERVAL = 2.0
@@ -57,6 +57,13 @@ PEER_TTL = 10.0
 OFFER_TIMEOUT = 300.0
 CHUNK = 256 * 1024
 MAX_JSON = 1 * 1024 * 1024
+# An offer lists every file of a batch (name, size, path), so it is allowed to be bigger. 50,000 files fit well inside.
+MAX_OFFER_JSON = 32 * 1024 * 1024
+MAX_FILES_PER_OFFER = 50000
+# /api/state is polled every ~800 ms: never send more than this many per-file rows (counts cover the rest).
+STATE_FILE_CAP = 100      # a pending offer (the Accept dialog lists them)
+STATE_ACTIVE_CAP = 10     # everything else: the UI only ever shows the first few names + the counts
+HISTORY_FILE_CAP = 50
 MAX_TEXT = 65536
 PROTO_VERSION = 1
 MAX_PORT_TRIES = 200
@@ -671,6 +678,12 @@ def verdict(states):
     return "unchecked"
 
 
+def set_received(o, fmeta, new):
+    """Set one file's received byte count and keep the offer total in step (O(1), caller holds the lock)."""
+    o["received"] += new - fmeta["received"]
+    fmeta["received"] = new
+
+
 def part_key_for(sender_id, sha, rel, size):
     if not sender_id or not sha:
         return None
@@ -1078,8 +1091,11 @@ class LanDrop:
         if not isinstance(files, list) or not files:
             raise ValueError("offer must list at least one file")
         sender_id = str(body.get("sender_id") or "")[:64]
+        if len(files) > MAX_FILES_PER_OFFER:
+            raise ValueError("too many files in one transfer (%d, max %d) - send them in smaller batches"
+                             % (len(files), MAX_FILES_PER_OFFER))
         clean = []
-        for f in files[:1000]:
+        for f in files:
             if not isinstance(f, dict):
                 raise ValueError("bad file entry")
             size = int(f.get("size") or 0)
@@ -1118,6 +1134,7 @@ class LanDrop:
             "trusted": False,
             "locks": set(),
             "rate": RateMeter(),
+            "scan": 0,
         }
         dkey = self.device_key_for(sender_id, src_ip)
         offer["device_key"] = dkey
@@ -1162,23 +1179,43 @@ class LanDrop:
             if r > 0:
                 speed = round(r, 1)
             eta = eta_for(o["received"], o["total"], speed)
+        files = o["files"]
+        shown = [dict({"name": f["name"], "size": f["size"], "received": f["received"],
+                       "saved_as": f["saved_as"], "sha256": f["sha256"], "done": f["done"],
+                       "verify": f.get("verify")}, **({"path": f["rel_path"]} if f.get("rel_path") else {}))
+                 for f in files[:STATE_FILE_CAP if o["status"] == "pending" else STATE_ACTIVE_CAP]]
+        done_n = 0
+        tops, top_seen, folders = [], set(), set()
+        for f in files:
+            if f["done"]:
+                done_n += 1
+            rp = f.get("rel_path")
+            if rp and "/" in rp:
+                folders.add(rp.split("/")[0])
+            if f["done"] and f["saved_as"] and len(tops) < 20:
+                t = f["saved_as"].split("/")[0] if rp and "/" in f["saved_as"] else f["saved_as"]
+                if t not in top_seen:
+                    top_seen.add(t)
+                    tops.append(t)
         return {
             "offer_id": o["offer_id"],
             "sender_id": o["sender_id"],
             "sender_name": o["sender_name"],
             "sender_os": o["sender_os"],
             "sender_ip": o["sender_ip"],
-            "files": [dict({"name": f["name"], "size": f["size"], "received": f["received"],
-                            "saved_as": f["saved_as"], "sha256": f["sha256"], "done": f["done"],
-                            "verify": f.get("verify")}, **({"path": f["rel_path"]} if f.get("rel_path") else {}))
-                      for f in o["files"]],
-            "verified": verdict([f.get("verify") for f in o["files"]]),
+            "files": shown,
+            "file_count": len(files),
+            "files_done": done_n,
+            "files_truncated": len(files) > len(shown),
+            "folder_count": len(folders),
+            "top_paths": tops,
+            "verified": verdict([f.get("verify") for f in files]),
             "total": o["total"],
             "received": o["received"],
             "status": o["status"],
             "auto": o["auto"],
             "trusted": o.get("trusted", False),
-            "resumable": any(f.get("part_key") for f in o["files"]),
+            "resumable": any(f.get("part_key") for f in files),
             "speed": speed,
             "speed_mbps": mbps(speed),
             "eta": eta,
@@ -1187,13 +1224,24 @@ class LanDrop:
 
     def add_history(self, entry):
         entry["time"] = time.time()
+        for k in ("files", "sha256"):
+            v = entry.get(k)
+            if isinstance(v, list):
+                if k == "files":
+                    entry.setdefault("file_count", len(v))
+                if len(v) > HISTORY_FILE_CAP:
+                    entry[k] = v[:HISTORY_FILE_CAP]
         self.history.insert(0, entry)
         del self.history[100:]
         self.persist()
 
     def finish_incoming_if_done(self, o):
         with self.lock:
-            if o["status"] == "accepted" and all(f["done"] for f in o["files"]):
+            fl, i = o["files"], o.get("scan", 0)
+            while i < len(fl) and fl[i]["done"]:
+                i += 1
+            o["scan"] = i
+            if o["status"] == "accepted" and i >= len(fl):
                 o["status"] = "completed"
                 o["finished"] = time.time()
                 self.add_history({
@@ -1446,8 +1494,8 @@ def upload_one(node, t, pa, offer_id, idx, path, sha, offset):
     if offset > size:
         offset = 0
     with node.lock:
+        t["sent"] += offset - t["files"][idx]["sent"]
         t["files"][idx]["sent"] = offset
-        t["sent"] = sum(f["sent"] for f in t["files"])
     conn = peer_conn(pa, 120)
     sent_now = 0
     try:
@@ -1684,7 +1732,10 @@ def public_outgoing(t):
     return {
         "transfer_id": t["transfer_id"], "peer_name": t["peer_name"], "peer_os": t.get("peer_os", ""),
         "peer_ip": t["peer_ip"], "peer_port": t["peer_port"], "status": t["status"],
-        "files": [dict(f) for f in t["files"]], "total": t["total"], "sent": t["sent"],
+        "files": [dict(f) for f in t["files"][:STATE_ACTIVE_CAP]], "file_count": len(t["files"]),
+        "files_truncated": len(t["files"]) > STATE_ACTIVE_CAP,
+        "verified": "verified" if t["files"] and all(f.get("verify") == "verified" for f in t["files"]) else "",
+        "total": t["total"], "sent": t["sent"],
         "speed": speed, "speed_mbps": mbps(speed), "eta": eta, "resumes": t.get("resumes", 0),
         "scheme": t.get("scheme") or "http",
         "error": t.get("error"), "created": t["created"],
@@ -1754,9 +1805,9 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return None
 
-    def read_json(self):
+    def read_json(self, limit=MAX_JSON):
         length = self.content_length()
-        if not length or length <= 0 or length > MAX_JSON:
+        if not length or length <= 0 or length > limit:
             raise ValueError("invalid JSON body length")
         self._body_consumed = True
         data = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1910,7 +1961,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "only available on this computer"}, 403)
         try:
             if path == "/api/offer":
-                body = self.read_json()
+                body = self.read_json(MAX_OFFER_JSON)
                 sid = str(body.get("sender_id") or "")[:64]
                 if not self.pin_ok(sid, query):
                     ip = self.client_address[0]
@@ -2174,8 +2225,7 @@ class Handler(BaseHTTPRequestHandler):
             with node.lock:
                 o["locks"].discard(index)
                 if not fmeta.get("part_key"):
-                    fmeta["received"] = 0
-                o["received"] = sum(f["received"] for f in o["files"])
+                    set_received(o, fmeta, 0)
             self.close_connection = True
             return self.send_json({"error": "upload failed: %s" % e}, 400)
         with node.lock:
@@ -2189,8 +2239,7 @@ class Handler(BaseHTTPRequestHandler):
         with node.lock:
             fmeta["verify"] = "mismatch"
             fmeta["sha256"] = e.actual
-            fmeta["received"] = 0
-            o["received"] = sum(f["received"] for f in o["files"])
+            set_received(o, fmeta, 0)
             o["status"] = "failed"
             o["finished"] = time.time()
             node.add_history({
@@ -2252,8 +2301,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         got = 0
         with node.lock:
-            fmeta["received"] = offset
-            o["received"] = sum(f["received"] for f in o["files"])
+            set_received(o, fmeta, offset)
         try:
             with open(part, mode) as out:
                 for chunk in chunks:
@@ -2261,8 +2309,7 @@ class Handler(BaseHTTPRequestHandler):
                     h.update(chunk)
                     got += len(chunk)
                     with node.lock:
-                        fmeta["received"] = offset + got
-                        o["received"] = sum(f["received"] for f in o["files"])
+                        set_received(o, fmeta, offset + got)
                         o["rate"].add(o["received"])
                         cancelled = o["status"] == "cancelled"
                     if cancelled:
@@ -2303,9 +2350,8 @@ class Handler(BaseHTTPRequestHandler):
             fmeta["saved_as"] = rel
             fmeta["sha256"] = digest
             fmeta["verify"] = "verified" if expected else "unchecked"
-            fmeta["received"] = offset + got
+            set_received(o, fmeta, offset + got)
             fmeta["done"] = True
-            o["received"] = sum(f["received"] for f in o["files"])
         print("[LanDrop] Received %s (%d bytes) from %s [%s%s]" %
               (rel, offset + got, o["sender_name"],
                "SHA-256 verified" if expected else "SHA-256 computed, sender gave none",
@@ -2832,6 +2878,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .bar > div { height:100%; width:0; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .25s; }
   .meta { color:var(--muted); font-size:12px; margin-top:6px; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; align-items:center; }
   .acts { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .batchlist { max-height:160px; overflow:auto; font-size:12px; color:var(--muted); margin-top:6px; word-break:break-all; }
+  .batchfiles summary { cursor:pointer; color:#9cc2ff; font-size:12px; margin-top:8px; }
   .tag { font-size:11px; padding:3px 8px; border-radius:999px; background:#26324c; text-transform:uppercase; letter-spacing:.04em; white-space:nowrap; }
   .tag.completed, .tag.active { background:rgba(46,204,143,.18); color:var(--good); }
   .tag.declined, .tag.failed, .tag.expired, .tag.revoked { background:rgba(255,93,108,.18); color:var(--bad); }
@@ -2978,6 +3026,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="hint" id="savedir"></div>
+      <div id="batch" style="margin-top:12px"></div>
       <div id="transfers" style="margin-top:12px"><div class="empty">No active transfers</div></div>
     </div>
     <div class="card localonly" id="historycard">
@@ -3230,16 +3279,103 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   // ---------- file + folder selection ----------
   // each entry: {file: File, path: "Folder/sub/name.ext" or "" for a loose file}
+
+  // ==== LANDROP-PURE-BEGIN (no DOM access in this block: tests/test_landrop.py runs it under Node) ====
+  function fmtCount(n){ return String(Math.round(n || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
   function cleanRel(p){ p = String(p || "").replace(/\\/g, "/").replace(/^\/+/, ""); var parts = p.split("/").filter(function(x){ return x && x !== "." && x !== ".."; }); return parts.join("/"); }
+  // "a.txt, b.txt, c.txt and 1,997 more" - never joins thousands of names
+  function nameSummary(names, total, max){
+    max = max || 3; names = names || []; if (total == null) total = names.length;
+    var shown = names.slice(0, max).join(", "), more = total - Math.min(names.length, max);
+    return more > 0 ? shown + (shown ? " and " : "") + fmtCount(more) + " more" : shown;
+  }
+  // sliding-window speed meter: add(seconds, bytes, files) -> rates() = {bps, fps}
+  function makeMeter(windowSec){
+    windowSec = windowSec || 6; var samples = [];
+    return {
+      add: function(t, bytes, files){ samples.push([t, bytes, files]); while (samples.length > 2 && (t - samples[0][0] > windowSec || samples.length > 400)) samples.shift(); },
+      rates: function(){
+        if (samples.length < 2) return {bps: 0, fps: 0};
+        var a = samples[0], b = samples[samples.length - 1], dt = b[0] - a[0];
+        if (dt <= 0) return {bps: 0, fps: 0};
+        return {bps: Math.max(0, (b[1] - a[1]) / dt), fps: Math.max(0, (b[2] - a[2]) / dt)};
+      }
+    };
+  }
+  // seconds left: the slower of "bytes left at the byte speed" and "files left at the file rate"
+  // (thousands of tiny files are limited by the per-file rate, not by bandwidth); null = unknown
+  function batchEta(r, bytesLeft, filesLeft){
+    if (filesLeft <= 0 && bytesLeft <= 0) return 0;
+    var e = null;
+    if (r.bps > 0 && bytesLeft > 0) e = bytesLeft / r.bps;
+    if (r.fps > 0 && filesLeft > 0) { var f = filesLeft / r.fps; e = e == null ? f : Math.max(e, f); }
+    return e;
+  }
+  // Runs worker(i, attempt) for i in [0, count) with at most "concurrency" in flight, retries failed items
+  // (opts.retries times, opts.retryDelay(n) ms apart), stops everything on a fatal error (opts.isFatal) or
+  // cancel(), and hands control back to the browser every opts.yieldEvery completions so the page never freezes.
+  function runBatch(opts){
+    var count = opts.count, conc = Math.max(1, opts.concurrency || 3), retries = opts.retries == null ? 3 : opts.retries;
+    var yieldEvery = opts.yieldEvery || 25;
+    var next = 0, active = 0, done = 0, finished = false, cancelled = false, fatal = null, failed = [], sinceYield = 0, paused = false, resolveFn;
+    function retryDelay(n){ return opts.retryDelay ? opts.retryDelay(n) : 600 * Math.pow(2, n); }
+    function tick(){ if (opts.onTick) { try { opts.onTick({done: done, active: active, failed: failed.length}); } catch (e) {} } }
+    function end(){ if (finished) return; finished = true; resolveFn({done: done, failed: failed, cancelled: cancelled, fatal: fatal, count: count}); }
+    function pump(){
+      if (finished) return;
+      if (cancelled || fatal) { if (active === 0) end(); return; }
+      if (paused) return;
+      while (active < conc && next < count) { var i = next++; active++; attempt(i, 0); }
+      if (active === 0 && next >= count) end();
+    }
+    function settle(){ active--; tick(); if (++sinceYield >= yieldEvery) { sinceYield = 0; paused = true; setTimeout(function(){ paused = false; pump(); }, 0); } else pump(); }
+    function attempt(i, n){
+      var p;
+      try { p = Promise.resolve(opts.worker(i, n)); } catch (e) { p = Promise.reject(e); }
+      p.then(function(){ done++; settle(); }, function(err){
+        if (cancelled) { settle(); return; }
+        if (opts.isFatal && opts.isFatal(err)) { if (!fatal) fatal = err; settle(); return; }
+        if (n < retries) { setTimeout(function(){ if (cancelled || fatal) settle(); else attempt(i, n + 1); }, retryDelay(n)); return; }
+        failed.push({index: i, error: err}); settle();
+      });
+    }
+    var promise = new Promise(function(res){ resolveFn = res; });
+    setTimeout(pump, 0);
+    return {promise: promise, cancel: function(){ cancelled = true; pump(); }, stats: function(){ return {done: done, active: active, next: next, failed: failed.length}; }};
+  }
+  // ==== LANDROP-PURE-END ====
+
   function addEntry(f, rel){ rel = cleanRel(rel); if (rel.indexOf("/") < 0) rel = ""; selected.push({file: f, path: rel}); }
-  function addFiles(list){ for (var i = 0; i < list.length; i++) addEntry(list[i], list[i].webkitRelativePath || ""); renderFiles(); }
+  // The browser hands over the whole list at once; copy it (the input is cleared right after) and add it in
+  // slices so a folder with thousands of files never blocks the page.
+  function addFiles(list){
+    clearTimeout(pickBusy);
+    var arr = Array.prototype.slice.call(list || []);
+    if (!arr.length) { renderFiles(); return Promise.resolve(); }
+    var i = 0;
+    return new Promise(function(res){
+      (function step(){
+        var end = Math.min(arr.length, i + 500);
+        for (; i < end; i++) addEntry(arr[i], arr[i].webkitRelativePath || "");
+        if (i < arr.length) { $("filelist").textContent = "Reading files\u2026 " + fmtCount(i) + " / " + fmtCount(arr.length); setTimeout(step, 0); return; }
+        renderFiles(); res();
+      })();
+    });
+  }
+  var pickBusy = 0;
+  function pickWait(){
+    $("filelist").textContent = "Waiting for the browser to hand over the files\u2026 (a big folder can take a minute)";
+    clearTimeout(pickBusy); pickBusy = setTimeout(renderFiles, 90000);
+  }
   function readAllEntries(reader){
     return new Promise(function(res){ var all = [];
       (function more(){ reader.readEntries(function(batch){ if (!batch.length) return res(all); all = all.concat(Array.prototype.slice.call(batch)); more(); }, function(){ res(all); }); })(); });
   }
+  var walked = 0;
   function walkEntry(entry){
     if (!entry) return Promise.resolve();
-    if (entry.isFile) return new Promise(function(res){ entry.file(function(f){ addEntry(f, entry.fullPath || f.name); res(); }, function(){ res(); }); });
+    if (entry.isFile) return new Promise(function(res){ entry.file(function(f){ addEntry(f, entry.fullPath || f.name);
+      if (++walked % 100 === 0) $("filelist").textContent = "Reading folder\u2026 " + fmtCount(walked) + " files"; res(); }, function(){ res(); }); });
     if (entry.isDirectory) return readAllEntries(entry.createReader()).then(function(kids){
       return kids.reduce(function(p, k){ return p.then(function(){ return walkEntry(k); }); }, Promise.resolve()); });
     return Promise.resolve();
@@ -3249,14 +3385,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (items && items.length && items[0].webkitGetAsEntry) {
       for (var i = 0; i < items.length; i++) { var en = items[i].kind === "file" ? items[i].webkitGetAsEntry() : null; if (en) entries.push(en); }
     }
-    if (!entries.length) { addFiles(dt.files); return Promise.resolve(); }
+    if (!entries.length) { return addFiles(dt.files); }
+    walked = 0;
     return entries.reduce(function(p, en){ return p.then(function(){ return walkEntry(en); }); }, Promise.resolve()).then(renderFiles);
   }
   var drop = $("drop");
-  $("pickfiles").onclick = function(e){ e.stopPropagation(); $("picker").click(); };
-  $("pickfolder").onclick = function(e){ e.stopPropagation(); $("folderpicker").click(); };
-  $("picker").addEventListener("change", function(e){ addFiles(e.target.files); e.target.value = ""; });
-  $("folderpicker").addEventListener("change", function(e){ addFiles(e.target.files); e.target.value = ""; });
+  $("pickfiles").onclick = function(e){ e.stopPropagation(); pickWait(); $("picker").click(); };
+  $("pickfolder").onclick = function(e){ e.stopPropagation(); pickWait(); $("folderpicker").click(); };
+  ["picker", "folderpicker"].forEach(function(id){
+    $(id).addEventListener("change", function(e){ addFiles(e.target.files); e.target.value = ""; });
+    $(id).addEventListener("cancel", function(){ clearTimeout(pickBusy); renderFiles(); });
+  });
   ["dragenter", "dragover"].forEach(function(ev){ drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.add("hover"); }); });
   ["dragleave", "drop"].forEach(function(ev){ drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.remove("hover"); }); });
   drop.addEventListener("drop", function(e){ addFromDataTransfer(e.dataTransfer); });
@@ -3264,23 +3403,101 @@ INDEX_HTML = r"""<!DOCTYPE html>
   window.addEventListener("drop", function(e){ e.preventDefault(); });
   function renderFiles(){
     if (!selected.length) { $("filelist").innerHTML = ""; return; }
-    var folders = {}, loose = [];
-    selected.forEach(function(s){ if (s.path) { var top = s.path.split("/")[0]; folders[top] = folders[top] || {n: 0, b: 0}; folders[top].n++; folders[top].b += s.file.size; } else loose.push(s.file); });
-    var lines = Object.keys(folders).map(function(k){ return "&#128193; " + esc(k) + "/ (" + folders[k].n + " files, " + fmtBytes(folders[k].b) + ")"; });
-    loose.forEach(function(f){ lines.push(esc(f.name) + " (" + fmtBytes(f.size) + ")"); });
-    $("filelist").innerHTML = lines.join("<br>") + '<br><a href="#" id="clearfiles" style="color:#9cc2ff">clear selection</a>';
+    var folders = {}, loose = [], bytes = 0;
+    selected.forEach(function(s){ bytes += s.file.size; if (s.path) { var top = s.path.split("/")[0]; folders[top] = folders[top] || {n: 0, b: 0}; folders[top].n++; folders[top].b += s.file.size; } else loose.push(s.file); });
+    var lines = Object.keys(folders).slice(0, 50).map(function(k){ return "&#128193; " + esc(k) + "/ (" + fmtCount(folders[k].n) + " files, " + fmtBytes(folders[k].b) + ")"; });
+    loose.slice(0, 50).forEach(function(f){ lines.push(esc(f.name) + " (" + fmtBytes(f.size) + ")"); });
+    if (loose.length > 50) lines.push("&hellip; and " + fmtCount(loose.length - 50) + " more files");
+    $("filelist").innerHTML = '<b style="color:var(--text)">' + fmtCount(selected.length) + ' file(s) &middot; ' + fmtBytes(bytes) + ' selected</b><br>' + lines.join("<br>") + '<br><a href="#" id="clearfiles" style="color:#9cc2ff">clear selection</a>';
     $("clearfiles").onclick = function(e){ e.preventDefault(); e.stopPropagation(); selected = []; renderFiles(); };
   }
+
+  // ---------- one aggregate progress card for a whole batch (never one row per file) ----------
+  var batchBox = $("batch"), batchCur = null, batchSeq = 0, batchLast = 0, batchTimer = 0;
+  function batchOpen(o){
+    var names = o.names || [], lst = names.slice(0, 20).map(function(n){ return "<div>" + esc(n) + "</div>"; }).join("");
+    if (o.count > names.length) lst += "<div>&hellip; and " + fmtCount(o.count - names.length) + " more</div>";
+    batchSeq++; batchCur = {id: batchSeq, cancel: o.onCancel, pending: null};
+    batchBox.innerHTML = '<div class="item"><div class="top"><b id="b-title"></b><span class="tag" id="b-tag"></span></div>' +
+      '<div class="bar"><div id="b-bar"></div></div><div class="meta"><span id="b-l"></span><span id="b-r"></span></div>' +
+      '<div class="meta"><span id="b-now" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%"></span></div>' +
+      '<details class="batchfiles"><summary>Show files</summary><div class="batchlist">' + lst + '</div></details>' +
+      '<div class="acts"><button class="bad small" id="b-cancel">Cancel</button><button class="secondary small" id="b-dismiss" style="display:none">Dismiss</button></div></div>';
+    $("b-cancel").onclick = function(){ this.disabled = true; if (batchCur && batchCur.cancel) batchCur.cancel(); };
+    $("b-dismiss").onclick = batchClose;
+    return batchCur;
+  }
+  function batchApply(v){
+    if (!batchCur) return;
+    batchLast = Date.now(); batchCur.pending = null;
+    $("b-title").textContent = v.title; $("b-tag").textContent = v.status; $("b-tag").className = "tag " + v.status;
+    $("b-bar").style.width = Math.max(0, Math.min(100, v.pct || 0)) + "%";
+    $("b-l").textContent = v.left || ""; $("b-r").textContent = v.right || ""; $("b-now").textContent = v.now || "";
+    if (v.final) { $("b-cancel").style.display = "none"; $("b-dismiss").style.display = "inline-block"; }
+  }
+  // updates are throttled to ~4 per second so thousands of tiny files cannot flood the page with redraws
+  function batchUpdate(h, v, force){
+    if (!batchCur || batchCur.id !== h.id) return;
+    if (force || Date.now() - batchLast >= 250) { clearTimeout(batchTimer); batchTimer = 0; return batchApply(v); }
+    batchCur.pending = v;
+    if (!batchTimer) batchTimer = setTimeout(function(){ batchTimer = 0; if (batchCur && batchCur.pending) batchApply(batchCur.pending); }, 260);
+  }
+  function batchClose(){ clearTimeout(batchTimer); batchTimer = 0; batchCur = null; batchBox.innerHTML = ""; }
+
+  // XMLHttpRequest POST with upload progress; rejects with err.status (HTTP error), err.network or err.aborted
+  function xhrSend(url, body, headers, hooks){
+    return new Promise(function(res, rej){
+      var x = new XMLHttpRequest(); x.open("POST", url);
+      for (var k in headers) x.setRequestHeader(k, headers[k]);
+      if (hooks.onXhr) hooks.onXhr(x);
+      x.upload.onprogress = function(e){ if (hooks.onProgress && e.lengthComputable) hooks.onProgress(e.loaded); };
+      x.onload = function(){
+        if (x.status >= 200 && x.status < 300) return res(x);
+        var msg = "upload failed (" + x.status + ")";
+        if (x.status === 410) msg = "cancelled by the receiver"; else if (x.status === 403) msg = "the computer is not accepting this transfer";
+        else { try { var j = JSON.parse(x.responseText); if (j && j.error) msg = j.error; } catch (e) {} }
+        var er = new Error(msg); er.status = x.status; rej(er);
+      };
+      x.onerror = function(){ var er = new Error("network error"); er.network = true; rej(er); };
+      x.ontimeout = x.onerror;
+      x.onabort = function(){ var er = new Error("cancelled"); er.aborted = true; rej(er); };
+      x.send(body);
+    });
+  }
+
+  // Copies the chosen files into this computer's staging area (3 at a time, one aggregate progress card).
   function stageFiles(files){
     var sid = (stageSeed + Math.random().toString(36).slice(2, 8)).replace(/[^a-z0-9]/gi, "").slice(0, 40);
-    var chain = Promise.resolve();
-    files.forEach(function(s){
-      chain = chain.then(function(){
+    var count = files.length, total = 0, doneN = 0, doneBytes = 0, inflight = {}, xhrs = {}, cancelled = false, runner = null, names = [];
+    for (var k = 0; k < count; k++) { total += files[k].file.size; if (k < 20) names.push(files[k].path || files[k].file.name); }
+    var showCard = count > 3 || total > 20 * 1024 * 1024, h = null, meter = makeMeter(6), lastSample = 0;
+    function view(status, force, final){
+      if (!h) return;
+      var sent = doneBytes; for (var q in inflight) sent += inflight[q];
+      var t = Date.now() / 1000; if (force || t - lastSample >= 0.25) { lastSample = t; meter.add(t, sent, doneN); }
+      var r = meter.rates(), eta = final ? null : batchEta(r, total - sent, count - doneN);
+      batchUpdate(h, {title: "Preparing " + fmtCount(count) + " file(s)", status: status, pct: final && status === "completed" ? 100 : (total ? sent / total * 100 : doneN / count * 100),
+        left: fmtCount(doneN) + " / " + fmtCount(count) + " files \u00b7 " + fmtBytes(sent) + " / " + fmtBytes(total),
+        right: final ? "" : (r.bps ? fmtSpeed(r.bps) : "") + (eta != null ? " \u00b7 " + fmtEta(eta) : ""), final: final}, force || final);
+    }
+    if (showCard) h = batchOpen({names: names, count: count, onCancel: function(){ cancelled = true; if (runner) runner.cancel(); for (var q in xhrs) { try { xhrs[q].abort(); } catch (e) {} } }});
+    view("preparing", true);
+    runner = runBatch({count: count, concurrency: 3, retries: 1, retryDelay: function(){ return 300; },
+      worker: function(i){
+        var s = files[i];
         var q = "/api/stage?stage=" + encodeURIComponent(sid) + "&name=" + encodeURIComponent(s.file.name) + (s.path ? "&path=" + encodeURIComponent(s.path) : "");
-        return fetch(q, {method: "POST", body: s.file}).then(function(r){ if (!r.ok) throw new Error("Could not prepare " + (s.path || s.file.name)); });
-      });
+        inflight[i] = 0;
+        return xhrSend(q, s.file, {}, {onXhr: function(x){ xhrs[i] = x; }, onProgress: function(n){ inflight[i] = n; view("preparing"); }})
+          .then(function(){ doneN++; doneBytes += s.file.size; delete inflight[i]; delete xhrs[i]; },
+                function(e){ delete inflight[i]; delete xhrs[i]; e.fileName = s.path || s.file.name; throw e; });
+      },
+      onTick: function(){ view("preparing"); } });
+    return runner.promise.then(function(r){
+      if (r.cancelled) { view("cancelled", true, true); var c = new Error("cancelled"); c.cancelled = true; throw c; }
+      if (r.fatal || r.failed.length) { var bad = r.fatal || r.failed[0].error; view("failed", true, true); throw new Error("Could not prepare " + (bad.fileName || "a file") + (bad.message ? " (" + bad.message + ")" : "")); }
+      view("completed", true, true); if (h) setTimeout(function(){ if (batchCur && batchCur.id === h.id) batchClose(); }, 1200);
+      return sid;
     });
-    return chain.then(function(){ return sid; });
   }
 
   // ---------- sending from this computer to a peer ----------
@@ -3290,69 +3507,88 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (!selected.length) { toast("Choose or drop files/folders first, then click a device"); return; }
     sending = true;
     var files = selected.slice(), pin = $("sendpin").value.trim();
-    toast("Preparing " + files.length + " file(s)\u2026");
+    toast("Preparing " + fmtCount(files.length) + " file(s)\u2026");
     stageFiles(files).then(function(sid){ target.stage = sid; if (pin) target.pin = pin; return postJSON("/api/send", target); })
       .then(function(){ selected = []; renderFiles(); toast("Offer sent \u2014 waiting for the other device to accept"); })
-      .catch(function(e){ toast("Send failed: " + e.message); })
+      .catch(function(e){ toast(e.cancelled ? "Cancelled" : "Send failed: " + e.message); })
       .then(function(){ sending = false; refresh(); });
   }
 
   // ---------- guest mode: a phone/browser sends files TO this computer ----------
   function guessDevice(){ var ua = navigator.userAgent; if (/iPhone/.test(ua)) return "iPhone"; if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
     if (/Android/.test(ua)) return "Android device"; if (/Macintosh/.test(ua)) return "Mac (browser)"; if (/Windows/.test(ua)) return "Windows (browser)"; return "Browser"; }
-  var guestXHR = null, guestCancelled = false;
-  function showGuestStatus(status, files, idx, frac, speed, eta){
-    guestActive = status === "waiting" || status === "transferring";
-    var pct = status === "completed" ? 100 : Math.round(((idx || 0) + (frac || 0)) / files.length * 100);
-    $("transfers").innerHTML = '<div class="item"><div class="top"><b>Sending ' + files.length + ' file(s) to ' + esc(state ? state.self.name : "this computer") + '</b><span class="tag ' + status + '">' + esc(status) + '</span></div>' +
-      '<div class="bar"><div style="width:' + pct + '%"></div></div><div class="meta"><span>' + pct + '%' + (eta != null ? ' &middot; ' + fmtEta(eta) : '') + '</span><span>' + (speed ? fmtSpeed(speed) : "") + '</span></div>' +
-      (guestActive ? '<div class="acts"><button class="bad small" id="guestcancel">Cancel</button></div>' : '') + '</div>';
-    var c = $("guestcancel"); if (c) c.onclick = function(){ guestCancelled = true; if (guestXHR) guestXHR.abort(); };
-  }
+  // One offer for the whole batch, then the files go up 3 at a time (each its own small request) with
+  // retries, one aggregate progress card (count, bytes, speed, ETA) and a Cancel that stops the whole batch.
   function guestSend(){
     if (sending) return;
     if (!selected.length) { toast("Choose files first"); return; }
-    sending = true; guestCancelled = false;
-    var files = selected.slice();
-    var offer = { sender_id: browserId, sender_name: guessDevice(), sender_os: "Browser",
-                  files: files.map(function(s){ var m = {name: s.file.name, size: s.file.size}; if (s.path) m.path = s.path; return m; }) };
-    var total = files.reduce(function(a, s){ return a + s.file.size; }, 0);
-    withPin(function(){ return postJSON("/api/offer", offer, pinHeaders()); }).then(function(o){
-      selected = []; renderFiles();
-      toast("Waiting for " + (state ? state.self.name : "the computer") + " to accept\u2026");
-      showGuestStatus("waiting", files);
-      function waitLoop(){
-        if (guestCancelled) return Promise.resolve(false);
-        return fetch("/api/offer/" + encodeURIComponent(o.offer_id)).then(function(r){ return r.json(); }).then(function(s){
-          if (s.status === "accepted") return true;
-          if (s.status === "declined" || s.status === "expired" || s.status === "cancelled" || !s.status) { showGuestStatus(s.status || "failed", files); return false; }
-          return new Promise(function(res){ setTimeout(res, 700); }).then(waitLoop);
-        });
-      }
-      return waitLoop().then(function(ok){
-        if (!ok) { if (guestCancelled) showGuestStatus("cancelled", files); return; }
-        var chain = Promise.resolve(), done = 0, t0 = Date.now();
-        files.forEach(function(s, i){
-          chain = chain.then(function(){
-            return new Promise(function(res, rej){
-              var x = new XMLHttpRequest(); guestXHR = x;
-              x.open("POST", "/api/upload/" + encodeURIComponent(o.offer_id) + "/" + i);
-              x.setRequestHeader("Content-Type", "application/octet-stream");
-              x.setRequestHeader("X-Filename", encodeURIComponent(s.file.name));
-              if (guestPin) x.setRequestHeader("X-LanDrop-Pin", guestPin);
-              x.upload.onprogress = function(e){ if (!e.lengthComputable) return; var sent = done + e.loaded, el = (Date.now() - t0) / 1000 || 1, sp = sent / el;
-                showGuestStatus("transferring", files, i, e.loaded / (e.total || 1), sp, sp > 0 ? (total - sent) / sp : null); };
-              x.onload = function(){ if (x.status === 200) { done += s.file.size; res(); } else rej(new Error(x.status === 410 ? "cancelled by the receiver" : "upload failed (" + x.status + ")")); };
-              x.onerror = function(){ rej(new Error("network error")); };
-              x.onabort = function(){ rej(new Error("cancelled")); };
-              x.send(s.file);
-            });
-          });
-        });
-        return chain.then(function(){ showGuestStatus("completed", files); toast("Sent!"); },
-          function(e){ showGuestStatus(guestCancelled ? "cancelled" : "failed", files); throw e; });
+    sending = true;
+    var files = selected.slice(), count = files.length, host = state ? state.self.name : "this computer";
+    var total = 0, names = [], offerFiles = new Array(count);
+    for (var k = 0; k < count; k++) {
+      var f = files[k]; total += f.file.size; if (k < 20) names.push(f.path || f.file.name);
+      var m = {name: f.file.name, size: f.file.size}; if (f.path) m.path = f.path; offerFiles[k] = m;
+    }
+    var what = count === 1 ? "1 file" : fmtCount(count) + " files";
+    var offerId = null, cancelled = false, runner = null, doneN = 0, doneBytes = 0, inflight = {}, xhrs = {}, nowName = "", lastSample = 0, meter = makeMeter(6);
+    var outcome = {status: "failed", note: ""};
+    var h = batchOpen({names: names, count: count, onCancel: function(){
+      cancelled = true; if (runner) runner.cancel(); for (var q in xhrs) { try { xhrs[q].abort(); } catch (e) {} } view("cancelled", "Cancelling\u2026", true); } });
+    function view(status, note, force, final){
+      var sent = doneBytes; for (var q in inflight) sent += inflight[q];
+      var t = Date.now() / 1000;
+      if (status === "transferring" && (force || t - lastSample >= 0.25)) { lastSample = t; meter.add(t, sent, doneN); }
+      var r = meter.rates(), eta = status === "transferring" ? batchEta(r, total - sent, count - doneN) : null;
+      batchUpdate(h, {title: "Sending " + what + " to " + host, status: status,
+        pct: status === "completed" ? 100 : (total ? sent / total * 100 : doneN / count * 100),
+        left: fmtCount(doneN) + " / " + fmtCount(count) + " files \u00b7 " + fmtBytes(sent) + " / " + fmtBytes(total),
+        right: status === "transferring" ? (r.bps ? fmtSpeed(r.bps) : "") + (eta != null ? " \u00b7 " + fmtEta(eta) : "") : "",
+        now: note || (status === "transferring" ? nowName : ""), final: final}, force || final);
+    }
+    var hdrs = {"Content-Type": "application/octet-stream"};
+    function waitLoop(){
+      if (cancelled) return Promise.resolve(false);
+      return fetch("/api/offer/" + encodeURIComponent(offerId)).then(function(r){ return r.json(); }).then(function(s){
+        if (s.status === "accepted") return true;
+        if (s.status === "declined" || s.status === "expired" || s.status === "cancelled" || !s.status) { outcome = {status: s.status || "failed", note: s.status === "declined" ? host + " declined" : ""}; return false; }
+        return new Promise(function(res){ setTimeout(res, 700); }).then(waitLoop);
       });
-    }).catch(function(e){ toast("Failed: " + e.message); }).then(function(){ sending = false; guestXHR = null; });
+    }
+    view("preparing", "Contacting " + host + "\u2026", true);
+    withPin(function(){ return postJSON("/api/offer", {sender_id: browserId, sender_name: guessDevice(), sender_os: "Browser", files: offerFiles}, pinHeaders()); }).then(function(o){
+      offerId = o.offer_id; selected = []; renderFiles(); guestActive = true;
+      toast("Waiting for " + host + " to accept\u2026");
+      view("waiting", "Waiting for " + host + " to accept " + what + "\u2026", true);
+      return waitLoop();
+    }).then(function(ok){
+      if (!ok) return;
+      if (guestPin) hdrs["X-LanDrop-Pin"] = guestPin;
+      view("transferring", "", true);
+      runner = runBatch({count: count, concurrency: 3, retries: 3,
+        isFatal: function(e){ return e.status === 401 || e.status === 403 || e.status === 404 || e.status === 410; },
+        worker: function(i){
+          var s = files[i], hd = {}; for (var hk in hdrs) hd[hk] = hdrs[hk];
+          hd["X-Filename"] = encodeURIComponent(s.file.name); nowName = s.path || s.file.name; inflight[i] = 0;
+          return xhrSend("/api/upload/" + encodeURIComponent(offerId) + "/" + i, s.file, hd, {onXhr: function(x){ xhrs[i] = x; }, onProgress: function(n){ inflight[i] = n; view("transferring", ""); }})
+            .then(function(){ doneN++; doneBytes += s.file.size; delete inflight[i]; delete xhrs[i]; },
+                  function(e){ delete inflight[i]; delete xhrs[i]; e.fileName = s.path || s.file.name; throw e; });
+        },
+        onTick: function(){ view("transferring", ""); } });
+      return runner.promise.then(function(r){
+        if (r.cancelled) outcome = {status: "cancelled", note: ""};
+        else if (r.fatal) outcome = {status: "failed", note: r.fatal.message};
+        else if (r.failed.length) outcome = {status: "failed", note: fmtCount(r.failed.length) + " file(s) could not be sent, e.g. " + (r.failed[0].error.fileName || "") + " (" + r.failed[0].error.message + ")"};
+        else outcome = {status: "completed", note: ""};
+      });
+    }).catch(function(e){ outcome = {status: cancelled ? "cancelled" : "failed", note: e.message}; })
+    .then(function(){
+      if (cancelled) outcome.status = "cancelled";
+      // tell the computer the batch is over so it does not show a transfer that never finishes
+      if (offerId && (outcome.status === "cancelled" || outcome.status === "failed")) postJSON("/api/offer/" + encodeURIComponent(offerId) + "/cancel", {}).catch(function(){});
+      view(outcome.status, outcome.note, true, true);
+      toast(outcome.status === "completed" ? "Sent!" : outcome.status === "cancelled" ? "Cancelled" : "Failed: " + (outcome.note || outcome.status));
+      guestActive = false; sending = false;
+    });
   }
   $("sendhere").onclick = guestSend;
 
@@ -3518,14 +3754,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
       var done = o.status === "completed", active = o.status === "accepted";
       if ((done || o.status === "failed" || o.status === "cancelled") && o.age > 3600) return;
       var pct = o.total ? Math.round(o.received / o.total * 100) : (done ? 100 : 0);
-      var names = o.files.map(function(f){ return f.saved_as || f.path || f.name; }).join(", ");
+      var fc = o.file_count || o.files.length;
+      var names = nameSummary(o.files.map(function(f){ return f.saved_as || f.path || f.name; }), fc);
       var note = fmtBytes(o.received) + " / " + fmtBytes(o.total);
+      if (fc > 1) note = fmtCount(o.files_done != null ? o.files_done : o.files.filter(function(f){ return f.done; }).length) + "/" + fmtCount(fc) + " files · " + note;
       if (done) note += " \u00b7 " + (o.verified === "verified" ? "Verified (SHA-256)" : o.verified === "mismatch" ? "SHA-256 MISMATCH" : "SHA-256 computed");
       if (active && o.received === 0) note = "Accepted \u2014 waiting for sender\u2026";
       if (o.auto) note += " \u00b7 auto-accepted (trusted)";
       var acts = "";
       if (active) acts = '<button class="bad small" data-cancel-offer="' + esc(o.offer_id) + '">Cancel</button>';
-      if (done) { var tops = {}; o.files.forEach(function(f){ var t = topPath(f); if (t) tops[t] = 1; });
+      if (done) { var tops = {}; (o.top_paths || o.files.map(topPath)).forEach(function(t){ if (t) tops[t] = 1; });
         var tl = Object.keys(tops); acts = tl.length ? '<button class="secondary small" data-open="' + esc(tl[0]) + '">Show in Folder</button>' : ""; }
       var status = done ? "completed" : (active ? "transferring" : o.status);
       items.push({t: o.age, html: card((done ? "Received from " : "Receiving from ") + o.sender_name, status, names, pct, active ? o.speed : 0, o.eta, note, acts)});
@@ -3534,13 +3772,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
       var pct = t.total ? Math.round(t.sent / t.total * 100) : (t.status === "completed" ? 100 : 0);
       var note = fmtBytes(t.sent) + " / " + fmtBytes(t.total);
       if (t.status === "waiting" || t.status === "offering") note = "Waiting for " + t.peer_name + " to accept\u2026";
-      if (t.status === "completed") note += " \u00b7 " + (t.files.length && t.files.every(function(f){ return f.verify === "verified"; }) ? "Verified (SHA-256)" : "sent");
+      if (t.status === "completed") note += " \u00b7 " + (t.verified === "verified" || (t.verified == null && t.files.length && t.files.every(function(f){ return f.verify === "verified"; })) ? "Verified (SHA-256)" : "sent");
       if (t.status === "declined") note = t.peer_name + " declined";
       if (t.resumes && t.status === "transferring") note += " \u00b7 resumed " + t.resumes + "x";
       if (t.error) note = t.error;
       var live = t.status === "offering" || t.status === "waiting" || t.status === "transferring";
       var acts = live ? '<button class="bad small" data-cancel-transfer="' + esc(t.transfer_id) + '">Cancel</button>' : "";
-      items.push({t: (Date.now() / 1000) - t.created, html: card("Sending to " + t.peer_name, t.status, t.files.map(function(f){ return f.path || f.name; }).join(", "), pct, t.status === "transferring" ? t.speed : 0, t.eta, note, acts)});
+      items.push({t: (Date.now() / 1000) - t.created, html: card("Sending to " + t.peer_name, t.status, nameSummary(t.files.map(function(f){ return f.path || f.name; }), t.file_count || t.files.length), pct, t.status === "transferring" ? t.speed : 0, t.eta, note, acts)});
     });
     items.sort(function(a, b){ return a.t - b.t; });
     var html = items.length ? items.map(function(x){ return x.html; }).join("") : '<div class="empty">No active transfers</div>';
@@ -3553,7 +3791,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (!isLocal) return;
     var h = state.history || [];
     setHTML($("history"), h.length ? h.map(function(x){ return '<div class="item"><div class="top"><span>' + (x.direction === "sent" ? "&#11014; Sent to " : "&#11015; From ") + esc(x.peer) + '</span><span style="display:flex;gap:6px;align-items:center">' + ((x.status === "completed" || x.verified === "mismatch") ? shaBadge(x.verified) : "") + '<span class="tag ' + esc(x.status) + '">' + esc(x.status) + '</span></span></div>' +
-      '<div class="meta"><span>' + esc((x.files || []).join(", ")) + ' &middot; ' + fmtBytes(x.bytes || 0) + (x.error ? ' &middot; ' + esc(x.error) : '') + '</span><span>' + new Date(x.time * 1000).toLocaleString() + '</span></div></div>'; }).join("") : '<div class="empty">Nothing yet</div>');
+      '<div class="meta"><span>' + esc(nameSummary(x.files || [], x.file_count || (x.files || []).length)) + ' &middot; ' + fmtBytes(x.bytes || 0) + (x.error ? ' &middot; ' + esc(x.error) : '') + '</span><span>' + new Date(x.time * 1000).toLocaleString() + '</span></div></div>'; }).join("") : '<div class="empty">Nothing yet</div>');
   }
 
   // ---------- settings drawer ----------
@@ -3598,11 +3836,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     });
     (state.incoming || []).forEach(function(o){
       if (o.status !== "completed" || seenDone[o.offer_id]) return; seenDone[o.offer_id] = true;
-      if (!firstLoad) webNotify("Received " + o.files.length + " file(s)", "From " + o.sender_name);
+      if (!firstLoad) webNotify("Received " + fmtCount(o.file_count || o.files.length) + " file(s)", "From " + o.sender_name);
     });
   }
 
+  var refreshBusy = 0, lastRefresh = 0;
   function refresh(){
+    // never stack requests (a slow/huge reply must not snowball), and poll a phone gently while it uploads
+    var now = Date.now();
+    if (refreshBusy && now - refreshBusy < 6000) return Promise.resolve();
+    if (guestActive && now - lastRefresh < 2500) return Promise.resolve();
+    refreshBusy = lastRefresh = now;
     return api("/api/state").then(function(st){
       state = st;
       var s = state.self;
@@ -3625,13 +3869,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
           currentOffer = pend[0];
           $("m-icon").innerHTML = osIcon(currentOffer.sender_os);
           var folders = {}; currentOffer.files.forEach(function(f){ if (f.path) folders[f.path.split("/")[0]] = 1; });
-          var nf = Object.keys(folders).length;
-          $("m-title").textContent = currentOffer.sender_name + " wants to send you " + currentOffer.files.length + " file(s)" + (nf ? " in " + nf + " folder(s)" : "");
+          var nf = currentOffer.folder_count != null ? currentOffer.folder_count : Object.keys(folders).length, fc = currentOffer.file_count || currentOffer.files.length;
+          $("m-title").textContent = currentOffer.sender_name + " wants to send you " + fmtCount(fc) + " file(s)" + (nf ? " in " + nf + " folder(s)" : "");
           $("m-sub").textContent = currentOffer.sender_os + " \u00b7 " + currentOffer.sender_ip + " \u00b7 " + fmtBytes(currentOffer.total);
-          $("m-files").innerHTML = currentOffer.files.map(function(f){ return "<li>" + esc(f.path || f.name) + " (" + fmtBytes(f.size) + ")</li>"; }).join("");
+          $("m-files").innerHTML = currentOffer.files.map(function(f){ return "<li>" + esc(f.path || f.name) + " (" + fmtBytes(f.size) + ")</li>"; }).join("") + (fc > currentOffer.files.length ? "<li>&hellip; and " + fmtCount(fc - currentOffer.files.length) + " more</li>" : "");
           $("m-trust").checked = false;
           $("overlay").classList.add("show");
-          if (!seenOffers[currentOffer.offer_id]) { seenOffers[currentOffer.offer_id] = true; chime(); webNotify("Incoming files", currentOffer.sender_name + " wants to send you " + currentOffer.files.length + " file(s)"); }
+          if (!seenOffers[currentOffer.offer_id]) { seenOffers[currentOffer.offer_id] = true; chime(); webNotify("Incoming files", currentOffer.sender_name + " wants to send you " + fmtCount(fc) + " file(s)"); }
         } else if (currentOffer && !pend.some(function(o){ return o.offer_id === currentOffer.offer_id; })) {
           $("overlay").classList.remove("show"); currentOffer = null;
         }
@@ -3640,7 +3884,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       }
       renderTransfers(); renderTexts();
       firstLoad = false;
-    }).catch(function(){});
+    }).catch(function(){}).then(function(){ refreshBusy = 0; });
   }
   refresh(); setInterval(refresh, 800);
 })();

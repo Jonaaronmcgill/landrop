@@ -441,12 +441,8 @@ func (n *node) uploadOne(t *transfer, pa peerAddr, offerID string, idx int, path
 		return stopErr{err}
 	}
 	n.mu.Lock()
+	t.Sent += offset - t.Files[idx].Sent
 	t.Files[idx].Sent = offset
-	var tot int64
-	for _, ff := range t.Files {
-		tot += ff.Sent
-	}
-	t.Sent = tot
 	n.mu.Unlock()
 	u := fmt.Sprintf("%s/api/upload/%s/%d", baseURL(pa), url.PathEscape(offerID), idx)
 	var body io.ReadCloser = http.NoBody

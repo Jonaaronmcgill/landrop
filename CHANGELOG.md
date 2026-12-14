@@ -2,6 +2,38 @@
 
 All notable changes to LanDrop are documented here.
 
+## [v1.1.1] - 2026-12-14
+
+Bug-fix release: **sending a big folder (thousands of files) from a phone no longer freezes the page.**
+Protocol unchanged and fully compatible with v1.0.0 / v1.1.0 (discovery, ports, SHA-256).
+
+### Fixed
+- **Folder with 2,000+ files froze the phone page.** The page drew one line per selected file, and the receiving
+  computer re-sent (and re-drew) every file name and hash of the batch in
+  `/api/state` every 800 ms. Now the selection shows a summary ("2,134 files, 1.2 GB") and a batch is one
+  aggregate progress card; the file list is collapsed (first 20 names, expandable).
+- **Only the first 1,000 files of a batch were accepted** (the rest was silently cut off, so the transfer failed
+  part-way). The limit is now 50,000 files per transfer; more is refused with a clear message instead of being
+  truncated. Offers (the manifest of file names) may be up to 32 MB instead of 1 MB.
+- **Uploads from a phone/browser are bounded**: 3 files at a time (was 1), each retried up to 3 times on a Wi-Fi hiccup,
+  and the page yields to the browser regularly so it stays responsive.
+- **Cancel stops the whole batch** from the phone and tells the computer, so it does not show a transfer that never ends.
+- Picking a big folder now shows "Waiting for the browser to hand over the files…" / "Reading files… n / N" while
+  the phone or browser prepares the list, instead of looking frozen.
+- The desktop UI no longer stacks `/api/state` requests and the phone polls gently while it uploads.
+
+### Changed
+- **`/api/state` payloads are bounded** whatever the batch size: per-file rows are capped (100 for an offer waiting for
+  Accept, 10 afterwards) and each offer/transfer carries `file_count`, `files_done`, `folder_count`, `top_paths`,
+  `verified`. The Accept dialog lists the first 100 files plus "and N more".
+- **One history entry per batch**, with at most 50 file names / hashes plus `file_count` (so `config.json` stays tiny).
+- Receiver bookkeeping is O(1) per chunk/file instead of re-adding every file each time (matters for 5,000+ files).
+- The computer's own folder drag-and-drop uses the same batch engine (3 at a time, progress, Cancel while preparing).
+
+### Notes
+- A v1.1.0 receiver still cuts offers at 1,000 files; update both sides (or send in batches of 1,000) when sending
+  bigger folders computer-to-computer.
+
 ## [v1.1.0] - 2026-12-13
 
 Everything still runs 100% offline on your own Wi-Fi / LAN: no CDNs, no internet services, no accounts.

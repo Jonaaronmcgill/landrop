@@ -1,12 +1,15 @@
 # LanDrop
 
-*Version 1.1.0*
+*Version 1.1.1*
 
 **AirDrop-style file transfer over your local WiFi / LAN** — between Windows, macOS and Linux, plus
 iPhone / iPad / Android phones through their web browser.
 
 - **Zero cloud.** Files go straight from one device to the other on your local network. Nothing is uploaded anywhere.
 - **No file-size limits** (beyond your disk space) — files are streamed in chunks directly between devices.
+- **Big folders are fine.** Thousands of small files (a phone camera roll, a source tree) go as one batch: one
+  progress bar with count, bytes, speed and ETA, 3 files in flight at a time, automatic retries, one Cancel for
+  the whole batch (up to 50,000 files per transfer).
 - **SHA-256 verification.** The sender hashes each file, the receiver hashes it while writing, and any mismatch is rejected and deleted.
 - **Accept / Decline handshake.** Incoming files always ask the receiver first.
 - **Duplicate-filename safety.** An existing file is never overwritten — you get `photo (1).jpg`, `photo (2).jpg`, …

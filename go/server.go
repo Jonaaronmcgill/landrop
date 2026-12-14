@@ -55,11 +55,13 @@ func sendErr(w http.ResponseWriter, status int, msg string) {
 
 func closeConn(w http.ResponseWriter) { w.Header().Set("Connection", "close") }
 
-func readJSON(r *http.Request) (map[string]any, error) {
-	if r.ContentLength <= 0 || r.ContentLength > maxJSON {
+func readJSON(r *http.Request) (map[string]any, error) { return readJSONLimit(r, maxJSON) }
+
+func readJSONLimit(r *http.Request, limit int64) (map[string]any, error) {
+	if r.ContentLength <= 0 || r.ContentLength > limit {
 		return nil, errors.New("invalid JSON body length")
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSON))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit))
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +319,7 @@ func (h handler) doPost(w http.ResponseWriter, r *http.Request) {
 	}
 	switch path {
 	case "/api/offer":
-		body, err := readJSON(r)
+		body, err := readJSONLimit(r, maxOfferJSON)
 		if err != nil {
 			sendErr(w, 400, err.Error())
 			return
@@ -829,8 +831,7 @@ func (h handler) handleUpload(w http.ResponseWriter, r *http.Request, offerID st
 	n.mu.Lock()
 	delete(o.locks, idx)
 	if err != nil && fm.PartKey == "" {
-		fm.Received = 0
-		o.Received = sumReceived(o)
+		setReceived(o, fm, 0)
 	}
 	n.mu.Unlock()
 	var sm *shaMismatch
@@ -881,8 +882,7 @@ func (n *node) failMismatch(o *offer, fm *fileMeta, e *shaMismatch) {
 	fm.Verify = "mismatch"
 	act := e.Actual
 	fm.SHA256 = &act
-	fm.Received = 0
-	o.Received = sumReceived(o)
+	setReceived(o, fm, 0)
 	o.Status = "failed"
 	o.Finished = time.Now()
 	names := []string{}
@@ -901,6 +901,12 @@ func unquote(s string) string {
 		return u
 	}
 	return s
+}
+
+// setReceived sets one file's received count and keeps the offer total in step (O(1); caller holds n.mu).
+func setReceived(o *offer, fm *fileMeta, v int64) {
+	o.Received += v - fm.Received
+	fm.Received = v
 }
 
 func sumReceived(o *offer) int64 {
@@ -974,8 +980,7 @@ func (n *node) streamToDisk(o *offer, fm *fileMeta, name string, src io.Reader, 
 		return "", e
 	}
 	n.mu.Lock()
-	fm.Received = offset
-	o.Received = sumReceived(o)
+	setReceived(o, fm, offset)
 	n.mu.Unlock()
 	for {
 		nr, er := src.Read(buf)
@@ -986,8 +991,7 @@ func (n *node) streamToDisk(o *offer, fm *fileMeta, name string, src io.Reader, 
 			h.Write(buf[:nr])
 			got += int64(nr)
 			n.mu.Lock()
-			fm.Received = offset + got
-			o.Received = sumReceived(o)
+			setReceived(o, fm, offset+got)
 			o.rate.add(o.Received)
 			cancelled := o.Status == "cancelled"
 			n.mu.Unlock()
@@ -1061,9 +1065,8 @@ func (n *node) streamToDisk(o *offer, fm *fileMeta, name string, src io.Reader, 
 	}
 	fm.SavedAs = &rel
 	fm.SHA256 = &sum
-	fm.Received = total
+	setReceived(o, fm, total)
 	fm.Done = true
-	o.Received = sumReceived(o)
 	n.mu.Unlock()
 	how := "SHA-256 computed, sender gave none"
 	if expectedSum != "" {
@@ -1143,8 +1146,7 @@ func (h handler) multipartFile(o *offer, part *multipart.Part, saved *[]string) 
 	fm.PartKey = key
 	delete(o.locks, idx)
 	if err != nil {
-		fm.Received = 0
-		o.Received = sumReceived(o)
+		setReceived(o, fm, 0)
 	}
 	n.mu.Unlock()
 	var sm *shaMismatch

@@ -1,6 +1,6 @@
 # LanDrop — Browser-Based Fallback
 
-*Version 1.1.0*
+*Version 1.1.1*
 
 The original browser-based LanDrop: a tiny **zero-dependency Python 3 local web server** that serves the
 LanDrop HTML/JavaScript page in your normal web browser. It speaks the same protocol as the native desktop

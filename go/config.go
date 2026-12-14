@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const appVersion = "1.1.0"
+const appVersion = "1.1.1"
 
 type trustedDev struct {
 	ID   string `json:"id"`

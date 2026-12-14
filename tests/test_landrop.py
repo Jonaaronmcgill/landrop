@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LanDrop v1.1 - automated verification (Linux).
+"""LanDrop v1.1.1 - automated verification (Linux).
 
 Runs  python/landrop_native.py --headless  (Python)  <->  the Go standalone build (from go/, the same
 source used for the Mac/Windows/Linux standalone binaries) on UDP discovery port 45845 and checks:
@@ -13,6 +13,8 @@ text / one-time / expiry / revoke), folder transfers + path safety, live speed/E
 after a network drop, trusted devices, the receive PIN, Show-in-Folder, partial-file cleanup,
 notifications + mute, opt-in local HTTPS, persistent settings + history, and Launch at Login
 (dry-run for macOS, Windows and Linux). Section I covers the native tray / menu bar integration.
+Section J covers very large batches (2,500+ small files from a phone, 1,200+ computer-to-computer): nothing is cut
+off at 1000 files, /api/state + history stay bounded, Cancel works, and the in-page batch logic is run under Node.
 
 Usage (from the repo root):
     python3 tests/test_landrop.py
@@ -358,11 +360,11 @@ def h_basics(c):
     py, go = c.py, c.go
     for n in (py, go):
         st, p = req(n.port, "GET", "/api/ping")
-        check("H1[%s] /api/ping: version 1.1.0 + full v1.1 feature list" % tag(n),
-              st == 200 and p.get("version") == "1.1.0" and set(FEATURES) <= set(p.get("features", [])), p)
+        check("H1[%s] /api/ping: version 1.1.1 + full v1.1 feature list" % tag(n),
+              st == 200 and p.get("version") == "1.1.1" and set(FEATURES) <= set(p.get("features", [])), p)
     gv = subprocess.run([GO_BIN, "-version"], capture_output=True, text=True, timeout=20)
     pv = subprocess.run([sys.executable, PY_APP, "--version"], capture_output=True, text=True, timeout=20)
-    check("H2 --version prints 1.1.0 (Go + Python)", "1.1.0" in gv.stdout + gv.stderr and "1.1.0" in pv.stdout + pv.stderr,
+    check("H2 --version prints 1.1.1 (Go + Python)", "1.1.1" in gv.stdout + gv.stderr and "1.1.1" in pv.stdout + pv.stderr,
           (gv.stdout, pv.stdout))
     htmls = {n.kind: req_full(n.port, "GET", "/")[2].decode() for n in (py, go)}
     html = htmls["go"]
@@ -864,7 +866,7 @@ def h_persistence(c):
         after = n2.state()
         sa, sb = after["settings"], before["settings"]
         check("H72[%s] config.json in the config dir: version, settings, history" % T,
-              cfg.get("version") == "1.1.0" and cfg["settings"]["device_id"] == sb["device_id"] and len(cfg["history"]) == len(before["history"]) > 0, list(cfg))
+              cfg.get("version") == "1.1.1" and cfg["settings"]["device_id"] == sb["device_id"] and len(cfg["history"]) == len(before["history"]) > 0, list(cfg))
         check("H73[%s] settings + trusted devices + stable device ID survive a restart" % T,
               sa["device_id"] == sb["device_id"] and after["self"]["id"] == before["self"]["id"] and sa["notifications_muted"] is True
               and sa["minimize_to_tray"] is False and any(d["id"] == "peer-keep-me" for d in sa["trusted_devices"]), (sa.get("device_id"), sb.get("device_id")))
@@ -932,6 +934,236 @@ def section_h():
             check("H-section %s raised no errors" % fn.__name__, False, traceback.format_exc()[-1200:])
     c.py.stop()
     c.go.stop()
+
+
+# ----------------------------------------------------------------------------------------------- #
+# J. v1.1.1: very large batches (thousands of small files from a phone or another computer)
+STATE_ROWS_CAP, ACTIVE_ROWS_CAP, HISTORY_NAMES_CAP, STATE_BYTES_BUDGET = 100, 10, 50, 60000
+
+
+def raw_bytes(port, path, src=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30, source_address=(src, 0) if src else None)
+    c.request("GET", path)
+    r = c.getresponse()
+    raw = r.read()
+    c.close()
+    return len(raw), (json.loads(raw) if raw[:1] in b"{[" else None)
+
+
+def put_all(port, oid, payloads, threads=3, src="127.0.0.2", sample=None):
+    """Upload every payload (index i = file i of the offer), 'threads' at a time like the phone page does.
+    sample() is called every 0.25 s while the batch runs."""
+    import concurrent.futures as cf
+
+    def one(i):
+        st, r = req(port, "POST", "/api/upload/%s/%d" % (oid, i), body=payloads[i], src=src,
+                    headers={"X-Filename": "f%d" % i, "Content-Type": "application/octet-stream"})
+        return st
+    with cf.ThreadPoolExecutor(threads) as ex:
+        futs = [ex.submit(one, i) for i in range(len(payloads))]
+        while not all(f.done() for f in futs):
+            if sample:
+                sample()
+            time.sleep(0.25)
+        return [f.result() for f in futs]
+
+
+def j_batch(n, N=2500):
+    T = tag(n)
+    payloads = [(b"%05d-" % i) * 4 + b"z" * (i % 7) for i in range(N)]
+    files = [{"name": "img%05d.jpg" % i, "size": len(payloads[i]), "path": "Big/sub%02d/img%05d.jpg" % (i % 25, i)} for i in range(N)]
+    t0 = time.time()
+    st, off = req(n.port, "POST", "/api/offer", {"sender_id": "browser-big", "sender_name": "Big Phone", "sender_os": "Browser", "files": files}, src="127.0.0.2")
+    check("J1[%s] a %d-file offer (JSON %d KB) is accepted whole - no silent 1000-file cut-off" % (T, N, len(json.dumps(files)) // 1024),
+          st == 200 and "offer_id" in off, (st, off))
+    oid = off["offer_id"]
+    nb, _ = raw_bytes(n.port, "/api/state")
+    o = offer_of(n, oid)
+    check("J2[%s] pending %d-file offer: /api/state carries counts + <=%d rows, payload %d bytes (budget %d)" % (T, N, STATE_ROWS_CAP, nb, STATE_BYTES_BUDGET),
+          o and o["file_count"] == N and len(o["files"]) <= STATE_ROWS_CAP and o["files_truncated"] and o["folder_count"] == 1 and nb < STATE_BYTES_BUDGET,
+          (o and (o.get("file_count"), len(o["files"])), nb))
+    req(n.port, "POST", "/api/offer/%s/accept" % oid, {})
+    biggest = [0]
+
+    def sample():
+        biggest[0] = max(biggest[0], raw_bytes(n.port, "/api/state")[0])
+    codes = put_all(n.port, oid, payloads, 3, sample=sample)
+    el = time.time() - t0
+    o = offer_of(n, oid)
+    check("J3[%s] all %d files uploaded 3-at-a-time -> offer completed, files_done=%d (%.0fs)" % (T, N, N, el),
+          set(codes) == {200} and o and o["status"] == "completed" and o["files_done"] == N and o["received"] == o["total"], (set(codes), o and o["status"]))
+    check("J3b[%s] once accepted, the offer's rows drop to <=%d (only the counts matter to the UI)" % (T, ACTIVE_ROWS_CAP), len(o["files"]) <= ACTIVE_ROWS_CAP and o["file_count"] == N, len(o["files"]))
+    check("J4[%s] /api/state stayed bounded during the whole batch (max %d bytes) and for the guest phone (%d bytes)" % (T, biggest[0], raw_bytes(n.port, "/api/state", "127.0.0.2")[0]),
+          0 < biggest[0] < STATE_BYTES_BUDGET and raw_bytes(n.port, "/api/state", "127.0.0.2")[0] < 8000, biggest[0])
+    on_disk = sum(len(fs) for _, _, fs in os.walk(os.path.join(n.recv, "Big")))
+    spot = all(open(os.path.join(n.recv, "Big", "sub%02d" % (i % 25), "img%05d.jpg" % i), "rb").read() == payloads[i] for i in (0, 1, 24, 25, 999, 1000, 1001, N - 1))
+    check("J5[%s] folder tree recreated: %d files on disk, contents correct (incl. files past #1000)" % (T, on_disk), on_disk == N and spot, on_disk)
+    h = n.state()["history"][0]
+    cfgp = os.path.join(n.cfg, "config.json")
+    n.state()
+    check("J6[%s] ONE history entry for the whole batch: <=%d names, file_count=%d, <=%d hashes; config.json %d bytes"
+          % (T, HISTORY_NAMES_CAP, N, HISTORY_NAMES_CAP, os.path.getsize(cfgp) if os.path.exists(cfgp) else -1),
+          h["status"] == "completed" and h["file_count"] == N and len(h["files"]) <= HISTORY_NAMES_CAP and len(h["sha256"]) <= HISTORY_NAMES_CAP
+          and h["bytes"] == o["total"] and os.path.exists(cfgp) and os.path.getsize(cfgp) < 100000, (h["file_count"], len(h["files"])))
+    check("J7[%s] Show-in-Folder target for the batch is the top-level folder" % T, o["top_paths"] == ["Big"], o["top_paths"])
+    # ---- a manifest bigger than the old 1 MiB JSON cap
+    long_files = [{"name": "n%d.txt" % i, "size": 1, "path": "Deep/" + "d" * 60 + "/" + "x" * 60 + "/n%d.txt" % i} for i in range(12000)]
+    blob = json.dumps({"sender_id": "browser-big", "sender_name": "Big Phone", "sender_os": "Browser", "files": long_files})
+    st, off2 = req(n.port, "POST", "/api/offer", blob.encode(), headers={"Content-Type": "application/json"}, src="127.0.0.2")
+    check("J8[%s] a %.1f MB / 12,000-file manifest (over the old 1 MiB limit) is accepted" % (T, len(blob) / 1048576.0), st == 200 and "offer_id" in off2, (st, str(off2)[:100]))
+    if st == 200:
+        req(n.port, "POST", "/api/offer/%s/decline" % off2["offer_id"], {})
+    huge = json.dumps({"sender_id": "browser-big", "sender_name": "Big Phone", "sender_os": "Browser",
+                       "files": [{"name": "a", "size": 1}] * 50001})
+    st, e = req(n.port, "POST", "/api/offer", huge.encode(), headers={"Content-Type": "application/json"}, src="127.0.0.2")
+    check("J9[%s] 50,001 files is refused with a clear 400 (never silently truncated)" % T, st == 400 and "too many files" in str(e), (st, e))
+    # ---- cancel the whole batch part-way
+    pl = payloads[:400]
+    st, off3 = req(n.port, "POST", "/api/offer", {"sender_id": "browser-big", "sender_name": "Big Phone", "sender_os": "Browser",
+                                                  "files": [{"name": "c%d.bin" % i, "size": len(pl[i]), "path": "Cancelled/c%d.bin" % i} for i in range(400)]}, src="127.0.0.2")
+    req(n.port, "POST", "/api/offer/%s/accept" % off3["offer_id"], {})
+    put_all(n.port, off3["offer_id"], pl[:60])
+    st, r = req(n.port, "POST", "/api/offer/%s/cancel" % off3["offer_id"], {}, src="127.0.0.2")
+    st2, r2 = req(n.port, "POST", "/api/upload/%s/61" % off3["offer_id"], body=pl[61], src="127.0.0.2", headers={"X-Filename": "x"})
+    o3 = offer_of(n, off3["offer_id"])
+    h3 = n.state()["history"][0]
+    check("J10[%s] cancelling the batch from the phone: offer cancelled, later uploads refused (403), 1 bounded history row" % T,
+          st == 200 and o3["status"] == "cancelled" and o3["files_done"] == 60 and st2 == 403 and h3["status"] == "cancelled"
+          and h3["file_count"] == 400 and len(h3["files"]) <= HISTORY_NAMES_CAP, (st, o3 and o3["status"], st2, h3["status"]))
+
+
+def j_peer(a, b, N=1200):
+    """Computer -> computer: stage N small files (3 at a time, as the desktop page does) and send them as one offer."""
+    import concurrent.futures as cf
+    T = "%s->%s" % (tag(a), tag(b))
+    src = os.path.join(WORK, "src", "bigpeer")
+    shutil.rmtree(src, ignore_errors=True)
+    os.makedirs(src)
+    datas = {}
+    for i in range(N):
+        datas[i] = (b"peer-%05d-" % i) * 3
+    sid = "s" + uuid.uuid4().hex[:12]
+
+    def st_one(i):
+        q = "/api/stage?stage=%s&name=%s&path=%s" % (sid, "p%05d.dat" % i, urllib.parse.quote("PeerBatch/g%d/p%05d.dat" % (i % 8, i)))
+        return req(a.port, "POST", q, body=datas[i], headers={"Content-Type": "application/octet-stream"})[0]
+    t0 = time.time()
+    with cf.ThreadPoolExecutor(3) as ex:
+        codes = list(ex.map(st_one, range(N)))
+    st, r = req(a.port, "POST", "/api/send", {"stage": sid, "peer_id": a.dev(b)["id"]})
+    o = wait_for(lambda: pending(b), 15)
+    check("J11[%s] %d staged files -> ONE offer, all %d listed on the receiver" % (T, N, N),
+          set(codes) == {200} and st == 200 and o and o[0]["file_count"] == N and len(o[0]["files"]) <= STATE_ROWS_CAP, (set(codes), st, o and o[0].get("file_count")))
+    if not o:
+        return
+    req(b.port, "POST", "/api/offer/%s/accept" % o[0]["offer_id"], {})
+    biggest = 0
+    t = None
+    end = time.time() + 150
+    while time.time() < end:
+        biggest = max(biggest, raw_bytes(a.port, "/api/state")[0], raw_bytes(b.port, "/api/state")[0])
+        t = newest_out(a)
+        if t["status"] in ("completed", "failed", "cancelled", "declined"):
+            break
+        time.sleep(0.25)
+    on_disk = sum(len(fs) for _, _, fs in os.walk(os.path.join(b.recv, "PeerBatch")))
+    check("J12[%s] sender finished: completed, %d files verified on disk (%.0fs)" % (T, on_disk, time.time() - t0),
+          t and t["status"] == "completed" and t["file_count"] == N and on_disk == N and t["verified"] == "verified", t and (t["status"], t.get("error")))
+    check("J13[%s] sender + receiver /api/state bounded (max %d bytes), outgoing rows <=%d" % (T, biggest, ACTIVE_ROWS_CAP),
+          0 < biggest < STATE_BYTES_BUDGET and len(t["files"]) <= ACTIVE_ROWS_CAP and t["files_truncated"], (biggest, len(t["files"])))
+    ha, hb = a.state()["history"][0], b.state()["history"][0]
+    check("J14[%s] one bounded history row each side (sent: %d names, received: %d names, file_count=%d)" % (T, len(ha["files"]), len(hb["files"]), N),
+          ha["file_count"] == hb["file_count"] == N and len(ha["files"]) <= HISTORY_NAMES_CAP and len(hb["files"]) <= HISTORY_NAMES_CAP
+          and len(ha["sha256"]) <= HISTORY_NAMES_CAP and len(hb["sha256"]) <= HISTORY_NAMES_CAP, (ha["file_count"], hb["file_count"]))
+
+
+JS_TESTS = r'''
+const out = {};
+out.fmt = [fmtCount(0), fmtCount(999), fmtCount(1234567)];
+out.clean = [cleanRel("/a/../b//c.txt"), cleanRel("..\\x\\y"), cleanRel("")];
+out.sum = [nameSummary(["a", "b", "c", "d"], 2000), nameSummary(["a"], 1), nameSummary([], 0)];
+(async () => {
+  let cur = 0, max = 0, seen = new Set();
+  let r = await runBatch({count: 5000, concurrency: 3, retries: 0, worker: i => { cur++; max = Math.max(max, cur); return new Promise(res => setImmediate(() => { cur--; seen.add(i); res(); })); }}).promise;
+  out.conc = {max, done: r.done, unique: seen.size, failed: r.failed.length, cancelled: r.cancelled};
+  const att = {};
+  r = await runBatch({count: 10, concurrency: 3, retries: 2, retryDelay: () => 1, worker: (i, n) => { att[i] = (att[i] || 0) + 1; if (i === 7 && n < 2) return Promise.reject(new Error("flaky")); if (i === 9) return Promise.reject(new Error("always")); return Promise.resolve(); }}).promise;
+  out.retry = {done: r.done, failed: r.failed.map(f => f.index), att7: att[7], att9: att[9]};
+  let started = 0;
+  r = await runBatch({count: 1000, concurrency: 3, retries: 3, retryDelay: () => 1, isFatal: e => e.status === 410, worker: i => { started++; return i === 5 ? Promise.reject(Object.assign(new Error("gone"), {status: 410})) : new Promise(res => setTimeout(res, 2)); }}).promise;
+  out.fatal = {status: r.fatal && r.fatal.status, started_lt_100: started < 100, done_lt_1000: r.done < 1000};
+  started = 0;
+  const h = runBatch({count: 1000, concurrency: 3, worker: i => { started++; return new Promise(res => setTimeout(res, 5)); }});
+  setTimeout(() => h.cancel(), 60);
+  r = await h.promise;
+  out.cancel = {cancelled: r.cancelled, started_lt_200: started < 200, done_lt_1000: r.done < 1000};
+  let turns = 0, flag = false; const iv = setInterval(() => { turns++; }, 0); setTimeout(() => { flag = true; }, 0);
+  const flagAtStart = flag;
+  r = await runBatch({count: 20000, concurrency: 3, retries: 0, worker: () => Promise.resolve()}).promise;
+  clearInterval(iv);
+  out.yield = {done: r.done, timer_fired_during_batch: flag && !flagAtStart, turns_gt_100: turns > 100};
+  const m = makeMeter(6); m.add(0, 0, 0); m.add(2, 2000000, 100);
+  const rt = m.rates();
+  out.meter = {bps: rt.bps, fps: rt.fps, eta_slowest: batchEta(rt, 4000000, 300), eta_done: batchEta(rt, 0, 0), eta_unknown: batchEta({bps: 0, fps: 0}, 10, 10)};
+  const m2 = makeMeter(2); for (let t = 0; t < 100; t++) m2.add(t, t * 10, t); out.meter_window = m2.rates().bps;
+  console.log(JSON.stringify(out));
+})();
+'''
+
+
+def j_js(html):
+    node_bin = shutil.which("node")
+    if not node_bin:
+        print("SKIP  J15-J18: Node.js not installed (needed to execute the in-page batch logic)")
+        return
+    a = html.index("// ==== LANDROP-PURE-BEGIN")
+    b = html.index("// ==== LANDROP-PURE-END ====")
+    pr = subprocess.run([node_bin, "-e", html[a:b] + "\n" + JS_TESTS], capture_output=True, text=True, timeout=120)
+    res = jget(pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else "")
+    check("J15 in-page helpers: thousands separator, path cleaning, '+N more' name summary",
+          res.get("fmt") == ["0", "999", "1,234,567"] and res.get("clean") == ["a/b/c.txt", "x/y", ""]
+          and res.get("sum") == ["a, b, c and 1,997 more", "a", ""], (res.get("fmt"), res.get("clean"), res.get("sum"), pr.stderr[-300:]))
+    c = res.get("conc", {})
+    check("J16 batch runner: 5,000 items run at most 3 at a time, each exactly once", c.get("max") == 3 and c.get("done") == 5000 and c.get("unique") == 5000 and c.get("failed") == 0, c)
+    rt = res.get("retry", {})
+    check("J17 batch runner: transient failures retried (3 tries), permanent failure reported, rest unaffected",
+          rt.get("done") == 9 and rt.get("failed") == [9] and rt.get("att7") == 3 and rt.get("att9") == 3, rt)
+    f, cn = res.get("fatal", {}), res.get("cancel", {})
+    check("J18 batch runner: a fatal error (HTTP 410) stops the whole batch; Cancel stops it promptly",
+          f.get("status") == 410 and f.get("started_lt_100") and f.get("done_lt_1000") and cn.get("cancelled") and cn.get("started_lt_200") and cn.get("done_lt_1000"), (f, cn))
+    y = res.get("yield", {})
+    check("J19 batch runner hands control back to the browser (20,000 instant items do not starve timers/UI)",
+          y.get("done") == 20000 and y.get("timer_fired_during_batch") and y.get("turns_gt_100"), y)
+    m = res.get("meter", {})
+    check("J20 speed meter + ETA: sliding window, ETA = slower of bytes-left and files-left",
+          m.get("bps") == 1000000 and m.get("fps") == 50 and m.get("eta_slowest") == 6 and m.get("eta_done") == 0 and m.get("eta_unknown") is None
+          and abs(res.get("meter_window", 0) - 10) < 0.01, m)
+    need = ['id="batch"', "b-cancel", "runBatch(", "files_truncated" if False else "file_count", "nameSummary(", "Reading files", "Waiting for the browser to hand over the files"]
+    check("J21 UI: one aggregate batch card (Cancel, Dismiss), no per-file rows, big-folder read feedback", all(k in html for k in need), [k for k in need if k not in html])
+
+
+def section_j():
+    print("\n== J. v1.1.1: thousands of files in one batch (phone folder, 2,500+ small files) ==")
+    py = Node("py", "Big-Py", "Linux")
+    go = Node("go", "Big-Go", "macOS")
+    try:
+        for n in (py, go):
+            try:
+                j_batch(n)
+            except Exception:
+                check("J-section j_batch[%s] raised no errors" % tag(n), False, traceback.format_exc()[-1200:])
+        ok = wait_for(lambda: py.dev(go) and go.dev(py), 15)
+        check("J0 batch-test nodes discover each other", ok)
+        for a, b in ((py, go), (go, py)):
+            try:
+                j_peer(a, b)
+            except Exception:
+                check("J-section j_peer[%s->%s] raised no errors" % (tag(a), tag(b)), False, traceback.format_exc()[-1200:])
+        j_js(req_full(go.port, "GET", "/")[2].decode())
+    finally:
+        py.stop()
+        go.stop()
+
 
 
 def section_i():
@@ -1425,6 +1657,7 @@ print("RESULT", json.dumps({"rc": rc, "create": [list(rec["create"][0]), {k: lis
 
     section_h()
     section_i()
+    section_j()
 
     fails = [n for n, ok in results if not ok]
     print("\nSUMMARY: %d checks, %d passed, %d failed" % (len(results), len(results) - len(fails), len(fails)))

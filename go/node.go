@@ -24,7 +24,14 @@ const (
 	offerTimeout    = 300 * time.Second
 	chunkSize       = 256 * 1024
 	maxJSON         = 1 << 20
-	protoVersion    = 1
+	// An offer lists every file of a batch, so it may be bigger; 50,000 files fit comfortably.
+	maxOfferJSON     = 32 << 20
+	maxFilesPerOffer = 50000
+	// /api/state is polled every ~800 ms: never more than this many per-file rows (counts cover the rest).
+	stateFileCap   = 100 // a pending offer (the Accept dialog lists them)
+	stateActiveCap = 10  // everything else: the UI only shows the first few names + the counts
+	historyFileCap = 50
+	protoVersion   = 1
 )
 
 type peer struct {
@@ -114,6 +121,7 @@ type historyEntry struct {
 	Peer      string   `json:"peer"`
 	PeerOS    string   `json:"peer_os"`
 	Files     []string `json:"files"`
+	FileCount int      `json:"file_count"`
 	Bytes     int64    `json:"bytes"`
 	Status    string   `json:"status"`
 	Seconds   float64  `json:"seconds"`
@@ -363,8 +371,8 @@ func (n *node) addIncomingOffer(body map[string]any, srcIP string) (*offer, erro
 	if !ok || len(files) == 0 {
 		return nil, fmt.Errorf("offer must list at least one file")
 	}
-	if len(files) > 1000 {
-		files = files[:1000]
+	if len(files) > maxFilesPerOffer {
+		return nil, fmt.Errorf("too many files in one transfer (%d, max %d) - send them in smaller batches", len(files), maxFilesPerOffer)
 	}
 	var metas []*fileMeta
 	var total int64
@@ -504,6 +512,11 @@ type offerPub struct {
 	Verified   string    `json:"verified"`
 	Trusted    bool      `json:"trusted"`
 	Resumable  bool      `json:"resumable"`
+	FileCount  int       `json:"file_count"`
+	FilesDone  int       `json:"files_done"`
+	Truncated  bool      `json:"files_truncated"`
+	FolderCnt  int       `json:"folder_count"`
+	TopPaths   []string  `json:"top_paths"`
 }
 
 // publicOffer must be called with n.mu held.
@@ -528,22 +541,51 @@ func publicOffer(o *offer) offerPub {
 		eta = etaFor(o.Received, o.Total, speed)
 	}
 	resumable := false
-	fs := make([]filePub, 0, len(o.Files))
-	states := []string{}
-	for _, f := range o.Files {
-		var vp *string
-		if f.Verify != "" {
-			v := f.Verify
-			vp = &v
+	capRows := stateActiveCap
+	if o.Status == "pending" {
+		capRows = stateFileCap
+	}
+	fs := make([]filePub, 0, capRows)
+	states := make([]string, 0, len(o.Files))
+	doneN := 0
+	folders := map[string]bool{}
+	tops := []string{}
+	topSeen := map[string]bool{}
+	for i, f := range o.Files {
+		if i < capRows {
+			var vp *string
+			if f.Verify != "" {
+				v := f.Verify
+				vp = &v
+			}
+			fs = append(fs, filePub{f.Name, f.Size, f.Received, f.SavedAs, f.SHA256, f.Done, vp, f.RelPath})
 		}
-		fs = append(fs, filePub{f.Name, f.Size, f.Received, f.SavedAs, f.SHA256, f.Done, vp, f.RelPath})
 		states = append(states, f.Verify)
 		if f.PartKey != "" {
 			resumable = true
 		}
+		if f.Done {
+			doneN++
+		}
+		if i := strings.IndexByte(f.RelPath, '/'); i > 0 {
+			folders[f.RelPath[:i]] = true
+		}
+		if f.Done && f.SavedAs != nil && len(tops) < 20 {
+			t := *f.SavedAs
+			if f.RelPath != "" {
+				if i := strings.IndexByte(t, '/'); i > 0 {
+					t = t[:i]
+				}
+			}
+			if !topSeen[t] {
+				topSeen[t] = true
+				tops = append(tops, t)
+			}
+		}
 	}
 	return offerPub{o.ID, o.SenderID, o.SenderName, o.SenderOS, o.SenderIP, fs, o.Total, o.Received,
-		o.Status, o.Auto, speed, mbps(speed), eta, round1(time.Since(o.Created).Seconds()), verdict(states), o.Trusted, resumable}
+		o.Status, o.Auto, speed, mbps(speed), eta, round1(time.Since(o.Created).Seconds()), verdict(states), o.Trusted, resumable,
+		len(o.Files), doneN, len(o.Files) > len(fs), len(folders), tops}
 }
 
 type transferPub struct {
@@ -563,6 +605,9 @@ type transferPub struct {
 	Created    float64    `json:"created"`
 	Resumes    int        `json:"resumes"`
 	Scheme     string     `json:"scheme"`
+	FileCount  int        `json:"file_count"`
+	Truncated  bool       `json:"files_truncated"`
+	Verified   string     `json:"verified"`
 }
 
 // publicTransfer must be called with n.mu held.
@@ -586,21 +631,42 @@ func publicTransfer(t *transfer) transferPub {
 		}
 		eta = etaFor(t.Sent, t.Total, speed)
 	}
-	files := make([]*outFile, len(t.Files))
+	nshow := len(t.Files)
+	if nshow > stateActiveCap {
+		nshow = stateActiveCap
+	}
+	files := make([]*outFile, nshow)
+	allOK := len(t.Files) > 0
 	for i, f := range t.Files {
-		c := *f
-		files[i] = &c
+		if i < nshow {
+			c := *f
+			files[i] = &c
+		}
+		if f.Verify != "verified" {
+			allOK = false
+		}
+	}
+	ver := ""
+	if allOK {
+		ver = "verified"
 	}
 	sch := t.Scheme
 	if sch == "" {
 		sch = "http"
 	}
-	return transferPub{t.ID, t.PeerName, t.PeerOS, t.PeerIP, t.PeerPort, t.Status, files, t.Total, t.Sent, speed, mbps(speed), eta, t.Error, t.Created, t.Resumes, sch}
+	return transferPub{t.ID, t.PeerName, t.PeerOS, t.PeerIP, t.PeerPort, t.Status, files, t.Total, t.Sent, speed, mbps(speed), eta, t.Error, t.Created, t.Resumes, sch, len(t.Files), len(t.Files) > nshow, ver}
 }
 
 // addHistory must be called with n.mu held.
 func (n *node) addHistory(e historyEntry) {
 	e.Time = nowF()
+	e.FileCount = len(e.Files)
+	if len(e.Files) > historyFileCap {
+		e.Files = e.Files[:historyFileCap]
+	}
+	if len(e.SHA256) > historyFileCap {
+		e.SHA256 = e.SHA256[:historyFileCap]
+	}
 	n.history = append([]historyEntry{e}, n.history...)
 	if len(n.history) > 100 {
 		n.history = n.history[:100]
