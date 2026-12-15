@@ -49,13 +49,20 @@ try:
 except ImportError:  # pragma: no cover - Python built without OpenSSL
     ssl = None
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 DISCOVERY_PORT = 45845
 DEFAULT_HTTP_PORT = 45846
 BEACON_INTERVAL = 2.0
 PEER_TTL = 10.0
 OFFER_TIMEOUT = 300.0
 CHUNK = 256 * 1024
+# A transfer socket that is silent this long is dead (Wi-Fi roam, changed IP, sleeping laptop): the receiver
+# closes it so the half-written .part is released and the sender's resume attempt can take over.
+UPLOAD_IDLE_TIMEOUT = float(os.environ.get("LANDROP_UPLOAD_IDLE_TIMEOUT", "45") or 45)
+UPLOAD_EVICT_WAIT = 8.0          # how long a resume waits for an abandoned upload handler to let go of its .part
+REPLACE_RETRIES = int(os.environ.get("LANDROP_REPLACE_RETRIES", "40") or 40)     # Windows: AV / indexer / stale handle
+REPLACE_DELAY = float(os.environ.get("LANDROP_REPLACE_DELAY", "0.5") or 0.5)
+UPLOAD_ATTEMPTS = 12             # sender: resume attempts per file (exponential back-off, ~75 s in total)
 MAX_JSON = 1 * 1024 * 1024
 # An offer lists every file of a batch (name, size, path), so it is allowed to be bigger. 50,000 files fit well inside.
 MAX_OFFER_JSON = 32 * 1024 * 1024
@@ -257,6 +264,26 @@ def is_link(s):
     return t.startswith(("http://", "https://")) and not re.search(r"\s", t)
 
 
+def enable_keepalive(sock, idle=20, interval=10, count=4):
+    """TCP keep-alive so a peer that vanished (Wi-Fi roam, changed IP) is noticed in about a minute
+    instead of never. Best effort: unsupported options are ignored."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, int(idle * 1000), int(interval * 1000)))
+            return
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        elif sys.platform == "darwin":
+            sock.setsockopt(socket.IPPROTO_TCP, 0x10, idle)          # TCP_KEEPALIVE (idle seconds)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, count)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
 class RateMeter:
     """Smoothed bytes/second (exponential moving average over >=0.25 s samples)."""
 
@@ -276,6 +303,11 @@ class RateMeter:
         inst = (total - self.last_b) / dt
         self.ema = inst if self.ema == 0 else 0.35 * inst + 0.65 * self.ema
         self.last_t, self.last_b = now, total
+
+    def reset(self, total):
+        """The counter jumped without data moving (a resume credits the bytes already on disk):
+        re-baseline so the jump is not counted as speed."""
+        self.last_t, self.last_b = time.time(), total
 
     def value(self):
         if not self.last_t or time.time() - self.last_t > 3:
@@ -635,8 +667,32 @@ class ShaMismatch(Exception):
         self.actual = actual
 
 
+class FinalizeError(Exception):
+    """The fully received .part could not be moved to its final name (kept on disk; the sender retries)."""
+
+
 class OffsetMismatch(Exception):
     pass
+
+
+_replace_fail = {"n": int(os.environ.get("LANDROP_TEST_REPLACE_FAIL", "0") or 0)}
+
+
+def replace_with_retry(src, dst):
+    """os.replace that rides out transient Windows sharing violations (antivirus / indexer / a stale handle
+    still closing) instead of failing the whole transfer on the very last step."""
+    last = None
+    for i in range(max(1, REPLACE_RETRIES)):
+        try:
+            if _replace_fail["n"] > 0:
+                _replace_fail["n"] -= 1
+                raise PermissionError(13, "simulated sharing violation")
+            os.replace(src, dst)
+            return
+        except PermissionError as e:
+            last = e
+            time.sleep(REPLACE_DELAY)
+    raise last
 
 
 def sha256_file(path):
@@ -777,6 +833,7 @@ class LanDrop:
         self.running = True
         self.devices = {}        # key -> device record (Connected & Attempted Devices panel)
         self.stage_hashes = {}   # staged file path -> sha256 computed while staging
+        self.uploads = {}        # part key -> the upload handler currently writing that .part
         self.texts = []          # quick text / link drops (newest first)
         self.shares = {}         # token -> "Send to Phone" share
         self.tls = None          # (cert_path, key_path, fingerprint) while Local HTTPS is on
@@ -1172,13 +1229,17 @@ class LanDrop:
         elapsed = 0.0
         if o["started"]:
             elapsed = (o["finished"] or time.time()) - o["started"]
-        speed = round(o["received"] / elapsed, 1) if elapsed > 0 else 0
+        # average over bytes that really crossed the wire (resumed bytes were already on disk)
+        speed = round(max(0, o["received"] - o.get("resumed", 0)) / elapsed, 1) if elapsed > 0 else 0
         eta = None
-        if o["status"] == "accepted" and o["received"]:
-            r = o["rate"].value()
-            if r > 0:
-                speed = round(r, 1)
-            eta = eta_for(o["received"], o["total"], speed)
+        idle = None
+        if o["status"] == "accepted":
+            r = o["rate"].value()                       # live rate only: 0 while nothing is arriving
+            speed = round(r, 1)
+            if o["received"] and r > 0:
+                eta = eta_for(o["received"], o["total"], speed)
+            if o["locks"] and o.get("last_data"):
+                idle = round(time.time() - o["last_data"], 1)
         files = o["files"]
         shown = [dict({"name": f["name"], "size": f["size"], "received": f["received"],
                        "saved_as": f["saved_as"], "sha256": f["sha256"], "done": f["done"],
@@ -1219,6 +1280,8 @@ class LanDrop:
             "speed": speed,
             "speed_mbps": mbps(speed),
             "eta": eta,
+            "idle": idle,
+            "error": o.get("error"),
             "age": round(time.time() - o["created"], 1),
         }
 
@@ -1258,6 +1321,36 @@ class LanDrop:
                 done = False
         if done:
             self.notify("LanDrop - files received", "Received %d file(s) from %s" % (len(o["files"]), o["sender_name"]))
+
+    def claim_upload(self, key, sock, offer_id, idx):
+        """Register the handler that is about to write this .part. An older handler for the same .part is an
+        abandoned connection (the sender only retries after its connection died): close it and wait until it
+        has let go of the file - on Windows an open handle blocks the final rename."""
+        self.evict_upload(key)
+        ent = {"sock": sock, "offer_id": offer_id, "idx": idx, "evicted": False, "released": threading.Event()}
+        with self.lock:
+            self.uploads[key] = ent
+        return ent
+
+    def release_upload(self, key, ent):
+        with self.lock:
+            if self.uploads.get(key) is ent:
+                del self.uploads[key]
+        ent["released"].set()
+
+    def evict_upload(self, key, wait=UPLOAD_EVICT_WAIT):
+        with self.lock:
+            ent = self.uploads.get(key) if key else None
+        if ent is None:
+            return False
+        ent["evicted"] = True
+        try:
+            ent["sock"].shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+        ent["released"].wait(wait)
+        print("[LanDrop] Closed a stalled upload so the transfer can resume")
+        return True
 
     def part_path(self, key):
         return os.path.join(self.save_dir, ".landrop-%s.part" % key)
@@ -1496,7 +1589,9 @@ def upload_one(node, t, pa, offer_id, idx, path, sha, offset):
     with node.lock:
         t["sent"] += offset - t["files"][idx]["sent"]
         t["files"][idx]["sent"] = offset
-    conn = peer_conn(pa, 120)
+        t["resumed"] = t.get("resumed", 0) + offset
+        t["rate"].reset(t["sent"])
+    conn = peer_conn(pa, 60)
     sent_now = 0
     try:
         try:
@@ -1510,6 +1605,8 @@ def upload_one(node, t, pa, offer_id, idx, path, sha, offset):
             for k, v in _peer_headers(t).items():
                 conn.putheader(k, v)
             conn.endheaders()
+            if conn.sock is not None:
+                enable_keepalive(conn.sock)
             with open(path, "rb") as f:
                 f.seek(offset)
                 while True:
@@ -1572,11 +1669,11 @@ def upload_with_resume(node, t, pa, offer_id, idx, path, sha):
     bytes it already holds (GET /api/resume/...) and continues from there; v1.0 receivers answer 404
     and simply get the whole file again. The receiver verifies the full-file SHA-256 at the end."""
     last = None
-    for attempt in range(8):
+    for attempt in range(UPLOAD_ATTEMPTS):
         if t.get("cancel"):
             raise Cancelled()
         if attempt:
-            time.sleep(0.3 * attempt)
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 10.0))
         offset = 0
         try:
             st, info = http_json_pa(pa, "GET", "/api/resume/%s/%d" % (urllib.parse.quote(offer_id), idx), timeout=10)
@@ -1722,7 +1819,7 @@ def public_outgoing(t):
     elapsed = 0.0
     if t.get("started"):
         elapsed = (t.get("finished") or time.time()) - t["started"]
-    speed = round(t["sent"] / elapsed, 1) if elapsed > 0 else 0
+    speed = round(max(0, t["sent"] - t.get("resumed", 0)) / elapsed, 1) if elapsed > 0 else 0
     eta = None
     if t["status"] == "transferring":
         r = t["rate"].value()
@@ -2110,6 +2207,11 @@ class Handler(BaseHTTPRequestHandler):
     # ---- resume + upload (receiver) --------------------------------------- #
     def handle_resume_query(self, oid, idx):
         node = self.node
+        # The sender only asks after its connection died, so a handler still holding this .part is a
+        # zombie (silent socket): close it instead of answering "busy" until the sender gives up.
+        o0 = node.incoming.get(oid)
+        if o0 and isinstance(idx, int) and 0 <= idx < len(o0["files"]):
+            node.evict_upload(o0["files"][idx].get("part_key"))
         with node.lock:
             o = node.incoming.get(oid)
             if not o:
@@ -2151,6 +2253,10 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.send_pin_required()
 
+        try:
+            self.connection.settimeout(UPLOAD_IDLE_TIMEOUT)     # a silent socket must not hold the file forever
+        except (OSError, ValueError):
+            pass
         ctype = self.headers.get("Content-Type") or ""
         if ctype.lower().startswith("multipart/form-data"):
             return self.handle_multipart_upload(o, ctype)
@@ -2165,6 +2271,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             offset = -1
 
+        if isinstance(index, int) and 0 <= index < len(o["files"]):
+            node.evict_upload(o["files"][index].get("part_key"))
         busy = False
         with node.lock:
             if index is None:
@@ -2198,9 +2306,14 @@ class Handler(BaseHTTPRequestHandler):
         with node.lock:
             if o["started"] is None:
                 o["started"] = time.time()
+        ent = None
+        if fmeta.get("part_key"):
+            ent = node.claim_upload(fmeta["part_key"], self.connection, offer_id, index)
         try:
             self.stream_to_disk(o, fmeta, name, self.body_reader(length), expected, offset,
-                                resumable=bool(fmeta.get("part_key")))
+                                resumable=bool(fmeta.get("part_key")), upload=ent)
+            with node.lock:
+                o["error"] = None
         except ShaMismatch as e:
             with node.lock:
                 o["locks"].discard(index)
@@ -2221,13 +2334,29 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 cur = 0
             return self.send_json({"error": str(e), "offset": cur}, 409)
+        except FinalizeError as e:
+            with node.lock:
+                o["locks"].discard(index)
+                o["error"] = str(e)
+            print("[LanDrop] %s" % e)
+            self.close_connection = True
+            return self.send_json({"error": str(e), "offset": fmeta["size"]}, 503)
         except Exception as e:
             with node.lock:
                 o["locks"].discard(index)
                 if not fmeta.get("part_key"):
                     set_received(o, fmeta, 0)
+                elif not (ent and ent["evicted"]):
+                    o["error"] = "upload interrupted: %s" % (e or e.__class__.__name__)
             self.close_connection = True
             return self.send_json({"error": "upload failed: %s" % e}, 400)
+        finally:
+            if ent is not None:
+                node.release_upload(fmeta["part_key"], ent)
+            try:
+                self.connection.settimeout(None)
+            except (OSError, ValueError):
+                pass
         with node.lock:
             o["locks"].discard(index)
         node.finish_incoming_if_done(o)
@@ -2260,7 +2389,7 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
             yield chunk
 
-    def stream_to_disk(self, o, fmeta, name, chunks, expected=None, offset=0, resumable=False):
+    def stream_to_disk(self, o, fmeta, name, chunks, expected=None, offset=0, resumable=False, upload=None):
         """Write chunks to a .part file, then move it to a unique final name (inside the file's
         sub-folder for folder transfers). Resumable uploads (peer sender + known SHA-256) use a
         deterministic .part that survives a network drop; offset > 0 appends to it. The full-file
@@ -2302,6 +2431,9 @@ class Handler(BaseHTTPRequestHandler):
         got = 0
         with node.lock:
             set_received(o, fmeta, offset)
+            o["resumed"] = o.get("resumed", 0) + offset
+            o["last_data"] = time.time()
+            o["rate"].reset(o["received"])
         try:
             with open(part, mode) as out:
                 for chunk in chunks:
@@ -2311,9 +2443,12 @@ class Handler(BaseHTTPRequestHandler):
                     with node.lock:
                         set_received(o, fmeta, offset + got)
                         o["rate"].add(o["received"])
+                        o["last_data"] = time.time()
                         cancelled = o["status"] == "cancelled"
                     if cancelled:
                         raise Cancelled()
+                    if upload is not None and upload["evicted"]:
+                        raise ConnectionError("superseded by a newer upload of the same file")
         except Cancelled:
             remove_part()
             raise
@@ -2338,7 +2473,16 @@ class Handler(BaseHTTPRequestHandler):
                 os.close(fd)
             except FileExistsError:
                 continue
-            os.replace(part, final)
+            try:
+                replace_with_retry(part, final)
+            except OSError as e:
+                try:                                   # never leave an empty "name (2).mp4" behind
+                    if os.path.getsize(final) == 0:
+                        os.remove(final)
+                except OSError:
+                    pass
+                raise FinalizeError("could not save %s: %s (the received data is kept; the sender will retry)" %
+                                    (name, e))
             break
         if resumable:
             try:
@@ -3760,6 +3904,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       if (fc > 1) note = fmtCount(o.files_done != null ? o.files_done : o.files.filter(function(f){ return f.done; }).length) + "/" + fmtCount(fc) + " files · " + note;
       if (done) note += " \u00b7 " + (o.verified === "verified" ? "Verified (SHA-256)" : o.verified === "mismatch" ? "SHA-256 MISMATCH" : "SHA-256 computed");
       if (active && o.received === 0) note = "Accepted \u2014 waiting for sender\u2026";
+      if (active && o.idle != null && o.idle > 10) note += " \u00b7 stalled \u2014 no data for " + Math.round(o.idle) + "s, waiting for the sender to reconnect";
+      if (active && o.error) note += " \u00b7 " + o.error;
       if (o.auto) note += " \u00b7 auto-accepted (trusted)";
       var acts = "";
       if (active) acts = '<button class="bad small" data-cancel-offer="' + esc(o.offer_id) + '">Cancel</button>';
@@ -3908,6 +4054,7 @@ class LanDropHTTPServer(ThreadingHTTPServer):
     def finish_request(self, request, client_address):
         """One port, both protocols: a TLS ClientHello (0x16) gets HTTPS while Local HTTPS is on;
         everything else (browsers, v1.0 peers) stays plain HTTP."""
+        enable_keepalive(request)
         ctx = self.tls_context_getter() if self.tls_context_getter else None
         tls_sock = None
         if ctx is not None:
@@ -4031,6 +4178,40 @@ def ensure_stdio():
             sys.stderr = log
 
 
+_instance_lock = {"fh": None}
+
+
+def acquire_single_instance(cfg_dir):
+    """One LanDrop per settings folder. Two copies share one device id, one save folder and the same
+    .part files, so they fight over ports and over half-received videos. Returns False if another
+    copy already runs (LANDROP_ALLOW_MULTIPLE=1 turns the guard off)."""
+    if os.environ.get("LANDROP_ALLOW_MULTIPLE"):
+        return True
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        fh = open(os.path.join(cfg_dir, "instance.lock"), "a+")
+        try:
+            if sys.platform.startswith("win"):
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        _instance_lock["fh"] = fh
+    except (OSError, ImportError):
+        pass          # cannot lock (read-only folder...): do not block startup
+    return True
+
+
+def already_running_message(cfg_dir):
+    return ("LanDrop is already running on this computer (settings folder %s). Use the window or tray "
+            "icon that is already open, or quit it first. Running two copies makes transfers fail." % cfg_dir)
+
+
 def add_common_args(ap):
     ap.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT,
                     help="preferred HTTP port (default %d; the next free port is used if busy)" %
@@ -4139,6 +4320,17 @@ def native_main(argv=None):
                     help="start hidden in the system tray / menu bar (used by Launch at Login)")
     args = ap.parse_args(argv)
 
+    cdir = os.path.abspath(os.path.expanduser(args.config_dir)) if args.config_dir else config_dir()
+    if not acquire_single_instance(cdir):
+        msg = already_running_message(cdir)
+        print("[LanDrop] " + msg)
+        if sys.platform.startswith("win") and not (args.headless or args.browser):
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(0, msg, "LanDrop", 0x40)
+            except Exception:
+                pass
+        return 1
     try:
         srv = LanDropServer(args.port, args.name, args.os_name, args.save_dir, args.config_dir).start()
     except OSError as e:

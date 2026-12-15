@@ -93,6 +93,17 @@ def native_main(argv=None):
                     help="start hidden in the system tray / menu bar (used by Launch at Login)")
     args = ap.parse_args(argv)
 
+    cdir = os.path.abspath(os.path.expanduser(args.config_dir)) if args.config_dir else config_dir()
+    if not acquire_single_instance(cdir):
+        msg = already_running_message(cdir)
+        print("[LanDrop] " + msg)
+        if sys.platform.startswith("win") and not (args.headless or args.browser):
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(0, msg, "LanDrop", 0x40)
+            except Exception:
+                pass
+        return 1
     try:
         srv = LanDropServer(args.port, args.name, args.os_name, args.save_dir, args.config_dir).start()
     except OSError as e:

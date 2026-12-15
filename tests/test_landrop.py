@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LanDrop v1.1.1 - automated verification (Linux).
+"""LanDrop v1.1.2 - automated verification (Linux).
 
 Runs  python/landrop_native.py --headless  (Python)  <->  the Go standalone build (from go/, the same
 source used for the Mac/Windows/Linux standalone binaries) on UDP discovery port 45845 and checks:
@@ -360,11 +360,11 @@ def h_basics(c):
     py, go = c.py, c.go
     for n in (py, go):
         st, p = req(n.port, "GET", "/api/ping")
-        check("H1[%s] /api/ping: version 1.1.1 + full v1.1 feature list" % tag(n),
-              st == 200 and p.get("version") == "1.1.1" and set(FEATURES) <= set(p.get("features", [])), p)
+        check("H1[%s] /api/ping: version 1.1.2 + full v1.1 feature list" % tag(n),
+              st == 200 and p.get("version") == "1.1.2" and set(FEATURES) <= set(p.get("features", [])), p)
     gv = subprocess.run([GO_BIN, "-version"], capture_output=True, text=True, timeout=20)
     pv = subprocess.run([sys.executable, PY_APP, "--version"], capture_output=True, text=True, timeout=20)
-    check("H2 --version prints 1.1.1 (Go + Python)", "1.1.1" in gv.stdout + gv.stderr and "1.1.1" in pv.stdout + pv.stderr,
+    check("H2 --version prints 1.1.2 (Go + Python)", "1.1.2" in gv.stdout + gv.stderr and "1.1.2" in pv.stdout + pv.stderr,
           (gv.stdout, pv.stdout))
     htmls = {n.kind: req_full(n.port, "GET", "/")[2].decode() for n in (py, go)}
     html = htmls["go"]
@@ -866,7 +866,7 @@ def h_persistence(c):
         after = n2.state()
         sa, sb = after["settings"], before["settings"]
         check("H72[%s] config.json in the config dir: version, settings, history" % T,
-              cfg.get("version") == "1.1.1" and cfg["settings"]["device_id"] == sb["device_id"] and len(cfg["history"]) == len(before["history"]) > 0, list(cfg))
+              cfg.get("version") == "1.1.2" and cfg["settings"]["device_id"] == sb["device_id"] and len(cfg["history"]) == len(before["history"]) > 0, list(cfg))
         check("H73[%s] settings + trusted devices + stable device ID survive a restart" % T,
               sa["device_id"] == sb["device_id"] and after["self"]["id"] == before["self"]["id"] and sa["notifications_muted"] is True
               and sa["minimize_to_tray"] is False and any(d["id"] == "peer-keep-me" for d in sa["trusted_devices"]), (sa.get("device_id"), sb.get("device_id")))
@@ -1163,6 +1163,189 @@ def section_j():
     finally:
         py.stop()
         go.stop()
+
+
+
+# ----------------------------------------------------------------------------------------------- #
+# K. v1.1.2: big videos over Wi-Fi - a stalled connection must never wedge a transfer
+def stalled_upload(port, oid, idx, data, cut, headers):
+    """Start an upload, send 'cut' bytes, then go silent WITHOUT closing (a Wi-Fi roam / changed IP)."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    hdr = "POST /api/upload/%s/%d HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\nContent-Type: application/octet-stream\r\n" % (oid, idx, len(data))
+    for k, v in headers.items():
+        hdr += "%s: %s\r\n" % (k, v)
+    s.sendall(hdr.encode() + b"\r\n")
+    s.sendall(data[:cut])
+    return s
+
+
+def socket_closed_by_peer(s, timeout=6):
+    """True once the peer has closed the connection (any final response bytes are read first)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        s.settimeout(max(0.1, end - time.time()))
+        try:
+            if s.recv(4096) == b"":
+                return True
+        except socket.timeout:
+            return False
+        except OSError:
+            return True
+    return False
+
+
+def k_offer(n, sender, data, h, name):
+    st, off = req(n.port, "POST", "/api/offer", {"sender_id": sender, "sender_name": "VideoPeer", "sender_os": "macOS",
+                                                "files": [{"name": name, "size": len(data), "sha256": h}]})
+    assert st == 200, (st, off)
+    req(n.port, "POST", "/api/offer/%s/accept" % off["offer_id"], {})
+    return off["offer_id"]
+
+
+def zero_byte_files(d):
+    return [n for n in os.listdir(d) if not n.startswith(".") and os.path.getsize(os.path.join(d, n)) == 0]
+
+
+def k_stalled(n):
+    data = os.urandom(3000000)
+    h = hashlib.sha256(data).hexdigest()
+    hd = {"X-SHA256": h, "X-Filename": "clip.mp4"}
+    # K1: a silent socket holds the upload of THIS offer; the sender's resume must take over, not get 'busy' forever
+    oid = k_offer(n, "peer-k1", data, h, "clip.mp4")
+    z = stalled_upload(n.port, oid, 0, data, 900000, hd)
+    time.sleep(1.2)
+    o = offer_of(n, oid)
+    check("K1a stalled upload is reported as stalled (idle seconds) and shows 0 speed, not a fake average",
+          o and o["idle"] is not None and o["idle"] >= 0.8 and o["speed"] == 0 and o["eta"] is None, o and (o["idle"], o["speed"], o["eta"]))
+    st, q = req(n.port, "GET", "/api/resume/%s/0" % oid)
+    check("K1b resume query takes over from the stalled upload (200 + offset, not 409 busy)",
+          st == 200 and 0 < q["offset"] <= 900000 and q.get("done") is False, (st, q))
+    check("K1c the stalled connection was closed by the receiver", socket_closed_by_peer(z))
+    z.close()
+    off_ = q.get("offset", 0)
+    st3, r3 = req(n.port, "POST", "/api/upload/%s/0" % oid, body=data[off_:], headers=dict(hd, **{"X-Resume-Offset": str(off_)}))
+    p = os.path.join(n.recv, "clip.mp4")
+    check("K1d resumed upload completes, SHA-256 verified, no .part and no empty placeholder files left",
+          st3 == 200 and r3.get("verify") == "verified" and os.path.exists(p) and sha(p) == h and not parts_in(n.recv)
+          and not zero_byte_files(n.recv), (st3, r3, zero_byte_files(n.recv)))
+    # K2: the zombie belongs to an OLDER offer, the sender retries under a NEW offer (same file, same device)
+    data2 = os.urandom(3000000)
+    h2 = hashlib.sha256(data2).hexdigest()
+    hd2 = {"X-SHA256": h2, "X-Filename": "clip2.mp4"}
+    oidA = k_offer(n, "peer-k2", data2, h2, "clip2.mp4")
+    z = stalled_upload(n.port, oidA, 0, data2, 1000000, hd2)
+    time.sleep(1.0)
+    oidB = k_offer(n, "peer-k2", data2, h2, "clip2.mp4")
+    st, q = req(n.port, "GET", "/api/resume/%s/0" % oidB)
+    check("K2a a new offer for the same file resumes past a zombie upload of the old offer", st == 200 and 0 < q["offset"] <= 1000000, (st, q))
+    off_ = q.get("offset", 0)
+    st3, r3 = req(n.port, "POST", "/api/upload/%s/0" % oidB, body=data2[off_:], headers=dict(hd2, **{"X-Resume-Offset": str(off_)}))
+    p2 = os.path.join(n.recv, "clip2.mp4")
+    check("K2b ... and finishes it (verified, one file, no leftovers)",
+          st3 == 200 and r3.get("verify") == "verified" and os.path.exists(p2) and sha(p2) == h2 and not parts_in(n.recv)
+          and not zero_byte_files(n.recv), (st3, r3))
+    z.close()
+
+
+def k_idle(n):
+    data = os.urandom(1500000)
+    h = hashlib.sha256(data).hexdigest()
+    oid = k_offer(n, "peer-k3", data, h, "idle.mp4")
+    z = stalled_upload(n.port, oid, 0, data, 400000, {"X-SHA256": h, "X-Filename": "idle.mp4"})
+    closed = socket_closed_by_peer(z, 8)
+    z.close()
+    o = offer_of(n, oid)
+    check("K3 a silent upload socket is dropped after the idle timeout (2 s here); partial data kept, error shown",
+          closed and o["status"] == "accepted" and o["idle"] is None and "interrupted" in (o["error"] or ""), (closed, o and (o["status"], o["idle"], o["error"])))
+    st, q = req(n.port, "GET", "/api/resume/%s/0" % oid)
+    check("K3b ... and the offer is immediately resumable", st == 200 and 0 < q["offset"] <= 400000, (st, q))
+
+
+def k_finalize_a(n):
+    data = os.urandom(1200000)
+    h = hashlib.sha256(data).hexdigest()
+    hd = {"X-SHA256": h, "X-Filename": "fin.mp4"}
+    oid = k_offer(n, "peer-k4", data, h, "fin.mp4")
+    st, r = req(n.port, "POST", "/api/upload/%s/0" % oid, body=data, headers=hd)
+    check("K4a save fails twice (sharing violation), the retries ride it out -> 200 verified, no empty files",
+          st == 200 and r.get("verify") == "verified" and sha(os.path.join(n.recv, "fin.mp4")) == h and not zero_byte_files(n.recv), (st, r))
+
+
+def k_finalize_b(n):
+    data = os.urandom(1200000)
+    h = hashlib.sha256(data).hexdigest()
+    hd = {"X-SHA256": h, "X-Filename": "fin2.mp4"}
+    oid = k_offer(n, "peer-k5", data, h, "fin2.mp4")
+    st, r = req(n.port, "POST", "/api/upload/%s/0" % oid, body=data, headers=hd)
+    o = offer_of(n, oid)
+    kept = [p for p in parts_in(n.recv) if p.endswith(".part")]
+    check("K5a save keeps failing: 503 (sender retries), data kept, NO empty 'name (2)' files, error visible",
+          st == 503 and kept and os.path.getsize(kept[0]) == len(data) and not zero_byte_files(n.recv)
+          and "could not save" in (o["error"] or "") and o["received"] == len(data), (st, r, o and o["error"]))
+    st, q = req(n.port, "GET", "/api/resume/%s/0" % oid)
+    check("K5b resume reports the full offset (no re-send of the whole video)", st == 200 and q["offset"] == len(data) and q["done"] is False, (st, q))
+    st, r = req(n.port, "POST", "/api/upload/%s/0" % oid, body=b"", headers=dict(hd, **{"X-Resume-Offset": str(len(data))}))
+    p = os.path.join(n.recv, "fin2.mp4")
+    check("K5c next attempt (offset == size) finishes the file", st == 200 and r.get("verify") == "verified" and os.path.exists(p) and sha(p) == h
+          and not zero_byte_files(n.recv) and not parts_in(n.recv), (st, r))
+
+
+def k_instance():
+    d = os.path.join(WORK, "k_inst")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    env = dict(os.environ, LANDROP_CONFIG_DIR=os.path.join(d, "cfg"), LANDROP_NO_TRAY="1", LANDROP_NOTIFY_LOG=os.path.join(d, "n.log"))
+    env.pop("LANDROP_ALLOW_MULTIPLE", None)
+    cmd = [sys.executable, "-u", PY_APP, "--headless", "--save-dir", os.path.join(d, "recv")]
+    p1 = subprocess.Popen(cmd + ["--name", "Inst1"], stdout=open(os.path.join(d, "1.log"), "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    procs.append(p1)
+    up = wait_for(lambda: "Open on this computer" in open(os.path.join(d, "1.log")).read(), 10)
+    p2 = subprocess.run(cmd + ["--name", "Inst2"], capture_output=True, text=True, env=env, timeout=30)
+    check("K6 a second copy on the same settings folder refuses to start (one copy per computer)",
+          up and p2.returncode == 1 and "already running" in p2.stdout, (p2.returncode, p2.stdout[-200:]))
+    p1.send_signal(signal.SIGTERM)
+    p1.wait(8)
+    p3 = subprocess.Popen(cmd + ["--name", "Inst3"], stdout=open(os.path.join(d, "3.log"), "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    procs.append(p3)
+    up3 = wait_for(lambda: "Open on this computer" in open(os.path.join(d, "3.log")).read(), 10)
+    check("K6b after the first copy quits, the lock is released and a new copy starts", up3)
+    p3.send_signal(signal.SIGTERM)
+    p3.wait(8)
+
+
+def section_k():
+    print("\n== K. v1.1.2: stalled / abandoned connections, finalize retries, progress numbers ==")
+    n = Node("py", "K-Py", "Linux", {"LANDROP_UPLOAD_IDLE_TIMEOUT": "2", "LANDROP_TEST_REPLACE_FAIL": "0",
+                                       "LANDROP_REPLACE_RETRIES": "3", "LANDROP_REPLACE_DELAY": "0.05"})
+    try:
+        for fn in (k_stalled, k_idle):
+            try:
+                fn(n)
+            except Exception:
+                check("K-section %s raised no errors" % fn.__name__, False, traceback.format_exc()[-1200:])
+    finally:
+        n.stop()
+    # separate node with the simulated save failure: 3 failures = exactly one fully failed attempt (3 retries)
+    n2 = Node("py", "K-Py2", "Linux", {"LANDROP_TEST_REPLACE_FAIL": "2", "LANDROP_REPLACE_RETRIES": "3", "LANDROP_REPLACE_DELAY": "0.05"})
+    try:
+        try:
+            k_finalize_a(n2)
+        except Exception:
+            check("K-section k_finalize_a raised no errors", False, traceback.format_exc()[-1200:])
+    finally:
+        n2.stop()
+    n3 = Node("py", "K-Py3", "Linux", {"LANDROP_TEST_REPLACE_FAIL": "4", "LANDROP_REPLACE_RETRIES": "3", "LANDROP_REPLACE_DELAY": "0.05"})
+    try:
+        try:
+            k_finalize_b(n3)
+        except Exception:
+            check("K-section k_finalize_b raised no errors", False, traceback.format_exc()[-1200:])
+    finally:
+        n3.stop()
+    try:
+        k_instance()
+    except Exception:
+        check("K-section k_instance raised no errors", False, traceback.format_exc()[-1200:])
 
 
 
@@ -1658,6 +1841,7 @@ print("RESULT", json.dumps({"rc": rc, "create": [list(rec["create"][0]), {k: lis
     section_h()
     section_i()
     section_j()
+    section_k()
 
     fails = [n for n, ok in results if not ok]
     print("\nSUMMARY: %d checks, %d passed, %d failed" % (len(results), len(results) - len(fails), len(fails)))

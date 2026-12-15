@@ -939,6 +939,8 @@
       if (fc > 1) note = fmtCount(o.files_done != null ? o.files_done : o.files.filter(function(f){ return f.done; }).length) + "/" + fmtCount(fc) + " files · " + note;
       if (done) note += " \u00b7 " + (o.verified === "verified" ? "Verified (SHA-256)" : o.verified === "mismatch" ? "SHA-256 MISMATCH" : "SHA-256 computed");
       if (active && o.received === 0) note = "Accepted \u2014 waiting for sender\u2026";
+      if (active && o.idle != null && o.idle > 10) note += " \u00b7 stalled \u2014 no data for " + Math.round(o.idle) + "s, waiting for the sender to reconnect";
+      if (active && o.error) note += " \u00b7 " + o.error;
       if (o.auto) note += " \u00b7 auto-accepted (trusted)";
       var acts = "";
       if (active) acts = '<button class="bad small" data-cancel-offer="' + esc(o.offer_id) + '">Cancel</button>';

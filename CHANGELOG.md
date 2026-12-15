@@ -2,6 +2,29 @@
 
 All notable changes to LanDrop are documented here.
 
+## [v1.1.2] - 2026-12-14
+
+Bug-fix release: **big videos over Wi-Fi no longer get stuck or fail when the connection hiccups.**
+Protocol unchanged and compatible with v1.0.0 / v1.1.0 / v1.1.1. A v1.1.0 or v1.1.1 *sender* benefits as soon
+as the *receiving* computer runs v1.1.2; update both for the best result.
+
+### Fixed
+- **A stalled connection wedged the whole transfer.** If the sender's Wi-Fi roamed or its address changed in the
+  middle of a big file, the receiver kept the dead connection open forever, and with it the half-received file.
+  Every retry was then answered "busy" until the sender gave up ("failed"), and on Windows the finished video could
+  not be saved because the stale connection still held the file. The receiver now closes silent connections
+  (45 s without data, plus TCP keep-alive), and a resume takes over from any stale upload of the same file at once.
+- **Windows: "failed" on the very last step.** Saving the finished file now retries for up to 20 s if Windows
+  (antivirus, search indexer) briefly locks it, and never leaves empty "name (2).mp4" files behind after a failed try.
+  The received data is kept and the sender simply resumes, without re-sending the video.
+- **Wrong percentage / speed / ETA.** Bytes already on disk from an earlier attempt are no longer counted as
+  "just received" speed, a stalled transfer shows 0 speed and no ETA (instead of a made-up average), and the card says
+  "stalled - no data for Ns, waiting for the sender to reconnect" or shows the last error.
+- **Sending retries longer**: 12 attempts with growing pauses (about 75 s) instead of 8 attempts in 8 s.
+- **Two copies of LanDrop on one computer** (same settings folder, same save folder, same half-received files) used
+  to start side by side on ports 45846, 45847, 45848...; a second copy now refuses to start. Set
+  LANDROP_ALLOW_MULTIPLE=1 to override.
+
 ## [v1.1.1] - 2026-12-14
 
 Bug-fix release: **sending a big folder (thousands of files) from a phone no longer freezes the page.**

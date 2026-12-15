@@ -1,6 +1,6 @@
 # LanDrop
 
-*Version 1.1.1*
+*Version 1.1.2*
 
 **AirDrop-style file transfer over your local WiFi / LAN** — between Windows, macOS and Linux, plus
 iPhone / iPad / Android phones through their web browser.
